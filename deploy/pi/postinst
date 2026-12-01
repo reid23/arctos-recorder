@@ -11,6 +11,8 @@ if [ "$1" = configure ]; then
     if [ -d /run/systemd/system ]; then
         systemctl disable --now arctos-recovery-agent.service 2>/dev/null || true
         systemctl daemon-reload
+        systemctl restart systemd-journald.service
+        journalctl --flush
         systemctl restart csw.service
     fi
 fi

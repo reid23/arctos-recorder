@@ -61,12 +61,14 @@ fn Camera(id: String) -> Element {
     let settings = use_watch(|hub| &hub.settings);
     let fields = use_watch(|hub| &hub.fields);
     let arctos_fields = use_watch(|hub| &hub.arctos_fields);
+    let stray_recordings = use_watch(|hub| &hub.stray_recordings);
     let mut view_width = use_signal(|| 0.0);
     let mut card = use_signal(|| None::<Rc<MountedData>>);
     let dragging = use_context::<Signal<Option<Drag>>>();
 
     let status = cameras.read().get(&id).cloned();
     let online = status.as_ref().is_some_and(|status| status.online);
+    let stray = stray_recordings.read().get(&id).cloned();
     let address = status.as_ref().map(|s| s.address);
     let hearing_audio = status.as_ref().is_some_and(|s| s.hearing_audio);
     let software_id = status.as_ref().and_then(|status| status.software_id.clone());
@@ -227,6 +229,9 @@ fn Camera(id: String) -> Element {
                 match field_status {
                     Some(status) => rsx! { FieldSummary { status } },
                     None => rsx! { p { class: "muted", "Not assigned to a field; not recording." } },
+                }
+                if let Some(match_id) = stray.filter(|_| online) {
+                    StrayRecording { camera: id.clone(), match_id }
                 }
                 label { class: "stream",
                     title: if settings.workflow.live_stream {
@@ -406,6 +411,24 @@ fn overlay_style(overlay: &Overlay, view_width: f64) -> String {
     )
 }
 
+/// A match the camera records though nothing tells it to, which it keeps
+/// writing to its disk until stopped.
+#[component]
+fn StrayRecording(camera: String, match_id: String) -> Element {
+    let hub = use_hub();
+    let title = hub.match_title(&match_id);
+    rsx! {
+        p { class: "error",
+            "Still recording {title}, though its field isn't. Everything it films is saved until it's stopped."
+        }
+        button {
+            title: "Finish this recording now, keeping the points the camera knows of, and don't record this match on it again",
+            onclick: move |_| hub.stop_recording(&camera, &match_id),
+            "Stop recording"
+        }
+    }
+}
+
 #[component]
 fn FieldSummary(status: FieldStatus) -> Element {
     let hub = use_hub();
@@ -422,6 +445,7 @@ fn FieldSummary(status: FieldStatus) -> Element {
             };
             format!("{verb} {title}: {} points, {state}", play.len())
         }
+        Directive::Stop { .. } => unreachable!("cameras are stopped, not fields"),
     };
     let finish = if let Directive::Record { match_id, .. } = status.directive.clone() {
         Some(match_id)

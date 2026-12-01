@@ -216,7 +216,7 @@ async fn forward_to_cloud(hub: Arc<Hub>, camera: String, link: Arc<CameraLink>) 
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     }
                 }
-                _ = changed => {}
+                _ = changed => tracing::info!("forwarding {camera} again with the new settings"),
             },
         }
     }

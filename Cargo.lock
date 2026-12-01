@@ -462,6 +462,7 @@ dependencies = [
  "nvml-wrapper",
  "protocol",
  "reqwest",
+ "rfd",
  "serde",
  "serde_json",
  "stitching",

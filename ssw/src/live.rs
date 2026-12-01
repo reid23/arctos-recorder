@@ -168,6 +168,7 @@ fn stitch_previews(
 ) -> Result<()> {
     let mut stitcher = LiveStitcher::new(&config.borrow_and_update(), preview_size, size)?;
     let mut frame = StereoYuv::new(preview_size);
+    let mut first = true;
     loop {
         runtime
             .block_on(frames.read_exact(frame.bytes_mut()))
@@ -179,6 +180,10 @@ fn stitch_previews(
         }
         let overlay = overlay.borrow().clone();
         let jpeg = stitcher.stitch(&frame, overlay.as_ref())?;
+        if first {
+            tracing::info!("stitched the first live preview");
+            first = false;
+        }
         panoramas.send_replace(Some(jpeg));
     }
 }

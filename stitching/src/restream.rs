@@ -57,10 +57,12 @@ pub enum Audio<'a> {
 }
 
 impl Audio<'_> {
-    /// ffmpeg arguments for this input. Timestamps come from the clock, as
-    /// for the video, so the two line up.
+    /// ffmpeg arguments for this input. An MPEG-TS stream's timestamps come
+    /// from the clock, as for the video, so the two line up. PCM, served in
+    /// real time, is timed by its samples: clock timestamps on it come out
+    /// about a day from the video's, and the audio is all but dropped.
     pub fn input_args(&self) -> Vec<String> {
-        let mut args = vec!["-use_wallclock_as_timestamps".to_owned(), "1".to_owned()];
+        let mut args = Vec::new();
         let (format, url) = match self {
             Audio::Pcm(url) => {
                 args.extend(
@@ -68,7 +70,10 @@ impl Audio<'_> {
                 );
                 ("s16le", url)
             }
-            Audio::MpegTs(url) => ("mpegts", url),
+            Audio::MpegTs(url) => {
+                args.extend(["-use_wallclock_as_timestamps", "1"].map(String::from));
+                ("mpegts", url)
+            }
         };
         args.extend(["-f", format, "-i", url].map(String::from));
         args
@@ -194,7 +199,10 @@ async fn last_lines(stderr: ChildStderr, sent: Arc<AtomicU64>) -> VecDeque<Strin
     let mut last = VecDeque::with_capacity(ERROR_LINES);
     while let Ok(Some(line)) = lines.next_line().await {
         if let Some(bytes) = total_size(&line) {
-            sent.store(bytes, Ordering::Relaxed);
+            let before = sent.swap(bytes, Ordering::Relaxed);
+            if before == 0 && bytes > 0 {
+                tracing::info!("the restream is sending");
+            }
         }
         if is_progress(&line) {
             continue;

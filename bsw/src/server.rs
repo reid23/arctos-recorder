@@ -13,7 +13,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -34,6 +34,10 @@ use crate::hub::{Hub, StereoPreview};
 use crate::settings::RigSetup;
 
 type ApiResult<T> = Result<T, (StatusCode, String)>;
+
+/// How long a camera's previews may arrive without pairing before it is
+/// reported: nothing can be stitched or streamed until they pair.
+const UNPAIRED_WARNING: Duration = Duration::from_secs(5);
 
 pub async fn serve(hub: Arc<Hub>) -> Result<()> {
     let app = Router::new()
@@ -103,13 +107,32 @@ async fn register(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(serde::Deserialize)]
+struct InstructionsQuery {
+    #[serde(default)]
+    wait: bool,
+}
+
 async fn instructions(
     State(hub): State<Arc<Hub>>,
     Path(camera): Path<String>,
+    Query(query): Query<InstructionsQuery>,
     Json(stats): Json<CameraStats>,
 ) -> ApiResult<Json<Instructions>> {
     if let Ok(bytes) = serde_json::to_vec(&stats) {
         hub.network.camera_received(&camera, bytes.len() as u64);
+    }
+    if query.wait {
+        let deadline = tokio::time::Instant::now() + api::INSTRUCTIONS_WAIT;
+        let (mut settings, mut fields, mut stopped) = hub.directive_changes();
+        while !hub.has_news_for(&camera, stats.recording.as_deref()) {
+            tokio::select! {
+                _ = settings.changed() => {}
+                _ = fields.changed() => {}
+                _ = stopped.changed() => {}
+                () = tokio::time::sleep_until(deadline) => break,
+            }
+        }
     }
     let instructions = hub.instructions(&camera, &stats).map_err(internal)?;
     let Some(instructions) = instructions else {
@@ -129,6 +152,8 @@ async fn preview(
     let link = hub.link(&camera).ok_or(StatusCode::NOT_FOUND)?;
     Ok(upgrade.on_upgrade(move |mut socket| async move {
         let mut pairer = PreviewPairer::default();
+        let mut last_paired = Instant::now();
+        let mut unpaired_reported = false;
         while let Some(Ok(message)) = socket.recv().await {
             let Message::Binary(message) = message else {
                 continue;
@@ -146,7 +171,21 @@ async fn preview(
                         side
                     };
                     link.previews[side.index()].send_replace(Some(jpeg.clone()));
-                    for preview in pairer.push(side, frame_timestamp, jpeg) {
+                    let pairs = pairer.push(side, frame_timestamp, jpeg);
+                    if !pairs.is_empty() {
+                        last_paired = Instant::now();
+                        if unpaired_reported {
+                            tracing::info!("{camera}'s previews pair up again");
+                            unpaired_reported = false;
+                        }
+                    } else if !unpaired_reported && last_paired.elapsed() >= UNPAIRED_WARNING {
+                        tracing::warn!(
+                            "{camera}'s left and right previews haven't been taken together for {}s, so there is nothing to stitch or stream",
+                            UNPAIRED_WARNING.as_secs()
+                        );
+                        unpaired_reported = true;
+                    }
+                    for preview in pairs {
                         let _ = link.live.send(preview);
                     }
                 }
@@ -237,6 +276,7 @@ async fn start_upload(
 ) -> ApiResult<StatusCode> {
     check_id(&camera)?;
     check_id(&match_id)?;
+    tracing::info!("{camera} is sending {match_id}: {:.0} MB", start.bytes as f64 / 1e6);
     hub.start_receiving(RecordingKey { match_id, camera }, start.bytes);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -285,17 +325,24 @@ async fn submit_recording(
         return Err((StatusCode::BAD_REQUEST, "match id mismatch".into()));
     }
     let dir = hub.paths.recording(&RecordingKey {
-        match_id,
+        match_id: match_id.clone(),
         camera: camera.clone(),
     });
     for (segment, file) in manifest.files() {
         if !dir.join(segment.dir_name()).join(file).exists() {
+            tracing::warn!("{camera} finished sending {match_id} without {}/{file}", segment.dir_name());
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("{} is missing", segment.dir_name()),
             ));
         }
     }
+    let minutes: f64 = manifest.segments.iter().map(|segment| segment.duration().as_secs_f64()).sum::<f64>() / 60.0;
+    tracing::info!(
+        "{camera} finished sending {match_id}: {} segments, {minutes:.1} minutes, {}",
+        manifest.segments.len(),
+        if manifest.audio { "with audio" } else { "without audio" }
+    );
     hub.submit_recording(&camera, manifest).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }

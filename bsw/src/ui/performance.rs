@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 use protocol::Memory;
 
 use super::use_watch;
-use crate::performance::{CameraUsage, ComputerUsage, LOSS_WINDOW};
+use crate::performance::{CameraUsage, ComputerUsage, DELAYED_POINTS, LOSS_WINDOW};
 
 /// In degrees Celsius; Raspberry Pis start slowing down at 80.
 const HOT: f64 = 80.0;
@@ -72,6 +72,10 @@ fn Camera(usage: CameraUsage) -> Element {
             Some(memory) => rsx! { MemoryUsage { label: "Memory", memory } },
             None => rsx! { Unknown { label: "Memory" } },
         }
+        match usage.disk {
+            Some(disk) => rsx! { MemoryUsage { label: "Disk", memory: disk } },
+            None => rsx! { Unknown { label: "Disk" } },
+        }
         match usage.temperature {
             Some(temperature) => rsx! {
                 div { class: "row",
@@ -81,6 +85,24 @@ fn Camera(usage: CameraUsage) -> Element {
                 }
             },
             None => rsx! { Unknown { label: "Temperature" } },
+        }
+        div { class: "row",
+            title: "How far back the footage the camera holds in memory reaches, for points that start late. Less than the camera buffer setting when the camera is short on memory.",
+            span { class: "label", "Buffer" }
+            match usage.buffer {
+                Some(buffer) => rsx! { span { "{buffer.as_secs_f64():.1} s" } },
+                None => rsx! { span { class: "muted", "Not recording" } },
+            }
+        }
+        div { class: "row",
+            title: "How late the start of a point typically reaches the camera: the median of its last {DELAYED_POINTS} \
+                    points. The camera buffer must exceed Before points by at least this, or the footage before \
+                    points is cut short",
+            span { class: "label", "Point delay" }
+            match usage.point_delay {
+                Some(delay) => rsx! { span { "{delay.as_secs_f64():.1} s" } },
+                None => rsx! { span { class: "muted", "No points yet" } },
+            }
         }
         table { class: "values losses",
             tr {

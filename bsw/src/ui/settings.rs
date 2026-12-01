@@ -1,5 +1,7 @@
-//! Settings take effect as soon as they are changed.
+//! Settings that set something going when changed take effect when their
+//! section is applied; the rest, as soon as they are changed.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -14,25 +16,70 @@ use crate::settings::{
     Align, LiveSettings, Overlay, RecordingSettings, Settings as AllSettings, Stitching, Workflow,
 };
 
+/// A part of the settings whose changes are held until it is applied,
+/// because applying them sets something going: fetching a tournament,
+/// reconnecting, restarting the live streams, or telling the cameras.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    Arctos,
+    Stitching,
+    Workflow,
+    Live,
+    Recordings,
+}
+
+impl Section {
+    /// Copies this section's settings from `from` into `to`.
+    fn copy(self, from: &AllSettings, to: &mut AllSettings) {
+        match self {
+            Section::Arctos => to.arctos.tournament = from.arctos.tournament.clone(),
+            Section::Stitching => {
+                to.stitching = from.stitching;
+                to.cloud = from.cloud.clone();
+            }
+            Section::Workflow => to.workflow = from.workflow.clone(),
+            Section::Live => to.live = from.live.clone(),
+            Section::Recordings => {
+                to.recordings_dir = from.recordings_dir.clone();
+                to.recording = from.recording.clone();
+            }
+        }
+    }
+}
+
+/// Unapplied changes, by section: the settings as they would be.
+type Drafts = Signal<BTreeMap<Section, AllSettings>>;
+
+/// Changes `section` in its draft, dropping the draft if that undoes every
+/// change.
+fn edit(mut drafts: Drafts, settings: Signal<AllSettings>, section: Section, change: impl FnOnce(&mut AllSettings)) {
+    let current = settings.read().clone();
+    drafts.with_mut(|drafts| {
+        let draft = drafts.entry(section).or_insert_with(|| current.clone());
+        change(draft);
+        let mut applied = current.clone();
+        section.copy(draft, &mut applied);
+        if applied == current {
+            drafts.remove(&section);
+        }
+    });
+}
+
 #[component]
 pub fn Settings() -> Element {
     let hub = use_hub();
-    let settings = use_watch(|hub| &hub.settings);
+    let settings_now = use_watch(|hub| &hub.settings);
     let fields = use_watch(|hub| &hub.arctos_fields);
-    let settings = settings.read();
-    let update = {
-        let hub = hub.clone();
-        move |change: fn(&mut AllSettings, String)| {
-            let hub = hub.clone();
-            move |value: String| hub.update_settings(|s| change(s, value))
+    let drafts: Drafts = use_signal(BTreeMap::new);
+    let settings = {
+        let mut shown = settings_now.read().clone();
+        for (section, draft) in drafts.read().iter() {
+            section.copy(draft, &mut shown);
         }
+        shown
     };
-    let toggle = {
-        let hub = hub.clone();
-        move |change: fn(&mut Workflow, bool)| {
-            let hub = hub.clone();
-            move |on: bool| hub.update_settings(|s| change(&mut s.workflow, on))
-        }
+    let toggle = move |section: Section, change: fn(&mut Workflow, bool)| {
+        move |on: bool| edit(drafts, settings_now, section, |s| change(&mut s.workflow, on))
     };
     let overlay = {
         let hub = hub.clone();
@@ -41,13 +88,11 @@ pub fn Settings() -> Element {
             move |value: f64| hub.update_settings(|s| change(&mut s.overlay, value))
         }
     };
-    let recording_time = {
-        let hub = hub.clone();
-        move |change: fn(&mut RecordingSettings, Duration)| {
-            let hub = hub.clone();
-            move |seconds: f64| {
-                hub.update_settings(|s| change(&mut s.recording, Duration::from_secs_f64(seconds)))
-            }
+    let recording_time = move |change: fn(&mut RecordingSettings, Duration)| {
+        move |seconds: f64| {
+            edit(drafts, settings_now, Section::Recordings, |s| {
+                change(&mut s.recording, Duration::from_secs_f64(seconds))
+            })
         }
     };
 
@@ -60,13 +105,14 @@ pub fn Settings() -> Element {
                 title: "The tournament's name in its address on Arctos: for events.californiajugger.org/spring-open, \
                         spring-open",
                 value: settings.arctos.tournament.clone(),
-                onchange: update(|s, v| s.arctos.tournament = v),
+                onchange: move |v: String| edit(drafts, settings_now, Section::Arctos, |s| s.arctos.tournament = v),
             }
             match &*fields.read() {
                 Ok(fields) if fields.is_empty() => rsx! { p { class: "muted", "No fields found." } },
                 Ok(fields) => rsx! { p { class: "muted", "Fields: {fields.join(\", \")}" } },
                 Err(error) => rsx! { p { class: "error", "Can't load the tournament's fields: {error}" } },
             }
+            Apply { section: Section::Arctos, drafts }
         }
         if cfg!(target_os = "linux") {
             CameraNetwork {}
@@ -82,10 +128,7 @@ pub fn Settings() -> Element {
                             r#type: "radio",
                             name: "stitching",
                             checked: settings.stitching == mode,
-                            onchange: {
-                                let hub = hub.clone();
-                                move |_| hub.update_settings(|s| s.stitching = mode)
-                            },
+                            onchange: move |_| edit(drafts, settings_now, Section::Stitching, |s| s.stitching = mode),
                         }
                         "{label}"
                     }
@@ -97,16 +140,17 @@ pub fn Settings() -> Element {
                     title: "The cloud stitching server's address, port included",
                     placeholder: "http://stitcher.example.org:7800",
                     value: settings.cloud.url.clone(),
-                    onchange: update(|s, v| s.cloud.url = v),
+                    onchange: move |v: String| edit(drafts, settings_now, Section::Stitching, |s| s.cloud.url = v),
                 }
                 TextInput {
                     label: "Token",
                     title: "The secret the cloud stitching server was started with (its SSW_TOKEN)",
                     kind: "password",
                     value: settings.cloud.token.clone(),
-                    onchange: update(|s, v| s.cloud.token = v),
+                    onchange: move |v: String| edit(drafts, settings_now, Section::Stitching, |s| s.cloud.token = v),
                 }
             }
+            Apply { section: Section::Stitching, drafts }
         }
         fieldset {
             legend { "Resource Usage" }
@@ -114,7 +158,7 @@ pub fn Settings() -> Element {
                 label: "Live stream",
                 title: "Restream each camera's stitched view to the stream server set in its box",
                 checked: settings.workflow.live_stream,
-                onchange: toggle(|w, on| w.live_stream = on),
+                onchange: toggle(Section::Workflow, |w, on| w.live_stream = on),
             }
             match settings.stitching {
                 Stitching::Local => rsx! {
@@ -122,13 +166,13 @@ pub fn Settings() -> Element {
                         label: "Stitch later",
                         title: "Keep recordings here until you stitch them from the Jobs pane",
                         checked: settings.workflow.stitch_later,
-                        onchange: toggle(|w, on| w.stitch_later = on),
+                        onchange: toggle(Section::Workflow, |w, on| w.stitch_later = on),
                     }
                     WorkflowCheck {
                         label: "Upload later",
                         title: "Keep stitched videos until you upload them from the Jobs pane",
                         checked: settings.workflow.upload_later,
-                        onchange: toggle(|w, on| w.upload_later = on),
+                        onchange: toggle(Section::Workflow, |w, on| w.upload_later = on),
                     }
                 },
                 // The stitching server uploads what it stitches.
@@ -137,16 +181,17 @@ pub fn Settings() -> Element {
                         label: "Stitch and upload later",
                         title: "Keep recordings here until you send them to the cloud from the Jobs pane",
                         checked: settings.stitches_later(),
-                        onchange: toggle(|w, on| {
+                        onchange: toggle(Section::Workflow, |w, on| {
                             w.stitch_later = on;
                             w.upload_later = on;
                         }),
                     }
                 },
             }
+            Apply { section: Section::Workflow, drafts }
         }
         if settings.workflow.live_stream {
-            fieldset {
+            fieldset { class: "wide-labels",
                 legend { "Live Stream" }
                 NumberInput {
                     label: "Width",
@@ -156,9 +201,8 @@ pub fn Settings() -> Element {
                     step: 8.0,
                     value: f64::from(settings.live.width),
                     unit: "px",
-                    onchange: {
-                        let hub = hub.clone();
-                        move |width: f64| hub.update_settings(|s| s.live.width = (width / 8.0).round() as u32 * 8)
+                    onchange: move |width: f64| {
+                        edit(drafts, settings_now, Section::Live, |s| s.live.width = (width / 8.0).round() as u32 * 8)
                     },
                 }
                 match settings.stitching {
@@ -171,10 +215,7 @@ pub fn Settings() -> Element {
                             step: 0.5,
                             value: settings.live.bitrate,
                             unit: "Mbps",
-                            onchange: {
-                                let hub = hub.clone();
-                                move |bitrate: f64| hub.update_settings(|s| s.live.bitrate = bitrate)
-                            },
+                            onchange: move |bitrate: f64| edit(drafts, settings_now, Section::Live, |s| s.live.bitrate = bitrate),
                         }
                         NumberInput {
                             label: "Bitrate to cloud",
@@ -184,9 +225,8 @@ pub fn Settings() -> Element {
                             step: 0.5,
                             value: settings.live.forward_bitrate,
                             unit: "Mbps",
-                            onchange: {
-                                let hub = hub.clone();
-                                move |bitrate: f64| hub.update_settings(|s| s.live.forward_bitrate = bitrate)
+                            onchange: move |bitrate: f64| {
+                                edit(drafts, settings_now, Section::Live, |s| s.live.forward_bitrate = bitrate)
                             },
                         }
                     },
@@ -199,10 +239,7 @@ pub fn Settings() -> Element {
                             step: 0.5,
                             value: settings.live.bitrate,
                             unit: "Mbps",
-                            onchange: {
-                                let hub = hub.clone();
-                                move |bitrate: f64| hub.update_settings(|s| s.live.bitrate = bitrate)
-                            },
+                            onchange: move |bitrate: f64| edit(drafts, settings_now, Section::Live, |s| s.live.bitrate = bitrate),
                         }
                     },
                 }
@@ -212,12 +249,9 @@ pub fn Settings() -> Element {
                             for it to end before changing",
                     span { class: "label", "Camera frames" }
                     select {
-                        onchange: {
-                            let hub = hub.clone();
-                            move |e: FormEvent| {
-                                if let Ok(index) = e.value().parse::<usize>() {
-                                    hub.update_settings(|s| s.live.camera_size = rig::PREVIEW_SIZES[index]);
-                                }
+                        onchange: move |e: FormEvent| {
+                            if let Ok(index) = e.value().parse::<usize>() {
+                                edit(drafts, settings_now, Section::Live, |s| s.live.camera_size = rig::PREVIEW_SIZES[index]);
                             }
                         },
                         for (index, (width, height)) in rig::PREVIEW_SIZES.into_iter().enumerate() {
@@ -237,26 +271,22 @@ pub fn Settings() -> Element {
                     max: f64::from(*LiveSettings::CAMERA_QUALITIES.end()),
                     step: 1.0,
                     value: f64::from(settings.live.camera_quality),
-                    onchange: {
-                        let hub = hub.clone();
-                        move |quality: f64| hub.update_settings(|s| s.live.camera_quality = quality.round() as u8)
+                    onchange: move |quality: f64| {
+                        edit(drafts, settings_now, Section::Live, |s| s.live.camera_quality = quality.round() as u8)
                     },
                 }
+                Apply { section: Section::Live, drafts }
             }
         }
         fieldset {
             legend { "Recordings" }
-            TextInput {
+            FolderInput {
                 label: "Folder",
-                title: "Where match videos are stored. Leave this blank to keep them in the data directory. \
-                        A full path. Used the next time the app starts; videos already stored stay where they are",
+                title: "Where match videos are stored; by default, in the data directory. Used the next time the \
+                        app starts; videos already stored stay where they are",
                 value: settings.recordings_dir.clone(),
-                placeholder: "Inside the data directory",
-                onchange: {
-                    let hub = hub.clone();
-                    move |directory: String| {
-                        hub.update_settings(|s| s.recordings_dir = directory.trim().to_owned())
-                    }
+                onchange: move |directory: String| {
+                    edit(drafts, settings_now, Section::Recordings, |s| s.recordings_dir = directory)
                 },
             }
             NumberInput {
@@ -267,17 +297,17 @@ pub fn Settings() -> Element {
                 max: f64::from(*RecordingSettings::CAMERA_QUALITIES.end()),
                 step: 1.0,
                 value: f64::from(settings.recording.camera_quality),
-                onchange: {
-                    let hub = hub.clone();
-                    move |quality: f64| hub.update_settings(|s| s.recording.camera_quality = quality.round() as u8)
+                onchange: move |quality: f64| {
+                    edit(drafts, settings_now, Section::Recordings, |s| s.recording.camera_quality = quality.round() as u8)
                 },
             }
             NumberSlider {
                 label: "Before points",
-                title: "Footage the cameras keep from before each point starts",
+                title: "Footage the cameras keep from before each point starts. Shorter than the camera buffer, \
+                        which must also cover how late a point's start reaches the cameras (see Performance)",
                 min: *RecordingSettings::MARGINS.start(),
-                max: *RecordingSettings::MARGINS.end(),
-                step: 0.5,
+                max: RecordingSettings::MARGINS.end().min(settings.recording.buffer.as_secs_f64() - RecordingSettings::STEP),
+                step: RecordingSettings::STEP,
                 value: settings.recording.margins.before.as_secs_f64(),
                 decimals: 1,
                 unit: " s",
@@ -288,7 +318,7 @@ pub fn Settings() -> Element {
                 title: "Footage the cameras keep from after each point ends",
                 min: *RecordingSettings::MARGINS.start(),
                 max: *RecordingSettings::MARGINS.end(),
-                step: 0.5,
+                step: RecordingSettings::STEP,
                 value: settings.recording.margins.after.as_secs_f64(),
                 decimals: 1,
                 unit: " s",
@@ -297,10 +327,11 @@ pub fn Settings() -> Element {
             NumberSlider {
                 label: "Camera buffer",
                 title: "How long a camera keeps undecided frames in memory. Older ones stay on disk until a \
-                        confirmation says whether they fall in a point. Longer uses more memory and less disk",
-                min: *RecordingSettings::BUFFERS.start(),
+                        confirmation says whether they fall in a point. Longer than Before points by at least how \
+                        late a point's start reaches the cameras (see Performance). Longer uses more memory",
+                min: RecordingSettings::BUFFERS.start().max(settings.recording.margins.before.as_secs_f64() + RecordingSettings::STEP),
                 max: *RecordingSettings::BUFFERS.end(),
-                step: 0.5,
+                step: RecordingSettings::STEP,
                 value: settings.recording.buffer.as_secs_f64(),
                 decimals: 1,
                 unit: " s",
@@ -310,12 +341,9 @@ pub fn Settings() -> Element {
                 title: "How finely stitched videos are compressed. Higher keeps more detail and makes bigger files",
                 span { class: "label", "Video quality" }
                 select {
-                    onchange: {
-                        let hub = hub.clone();
-                        move |e: FormEvent| {
-                            if let Ok(index) = e.value().parse::<usize>() {
-                                hub.update_settings(|s| s.recording.video_quality = VideoQuality::ALL[index]);
-                            }
+                    onchange: move |e: FormEvent| {
+                        if let Ok(index) = e.value().parse::<usize>() {
+                            edit(drafts, settings_now, Section::Recordings, |s| s.recording.video_quality = VideoQuality::ALL[index]);
                         }
                     },
                     for (index, (quality, name)) in VideoQuality::ALL.into_iter().zip(["Low", "Standard", "High", "Very high"]).enumerate() {
@@ -323,6 +351,7 @@ pub fn Settings() -> Element {
                     }
                 }
             }
+            Apply { section: Section::Recordings, drafts }
         }
         fieldset {
             legend { "Scoreboard overlay" }
@@ -586,6 +615,64 @@ fn NumberInput(
                 },
             }
             span { "{unit}" }
+        }
+    }
+}
+
+/// Applies `section`'s changes; only clickable while there are some.
+#[component]
+fn Apply(section: Section, mut drafts: Drafts) -> Element {
+    let hub = use_hub();
+    let changed = drafts.read().contains_key(&section);
+    rsx! {
+        div { class: "row apply",
+            button {
+                disabled: !changed,
+                title: if changed { "Use the changes made above" } else { "Nothing has changed" },
+                onclick: move |_| {
+                    let draft = drafts.write().remove(&section);
+                    if let Some(draft) = draft {
+                        hub.update_settings(|s| section.copy(&draft, s));
+                    }
+                },
+                "Apply"
+            }
+        }
+    }
+}
+
+/// A folder chosen with the system's folder picker; empty for the default.
+#[component]
+fn FolderInput(label: &'static str, title: &'static str, value: String, onchange: EventHandler<String>) -> Element {
+    let start = value.clone();
+    rsx! {
+        div { class: "row", title,
+            span { class: "label", "{label}" }
+            span { class: if value.is_empty() { "folder muted" } else { "folder" },
+                if value.is_empty() { "Inside the data directory" } else { "{value}" }
+            }
+            button {
+                onclick: move |_| {
+                    let start = start.clone();
+                    spawn(async move {
+                        let mut dialog = rfd::AsyncFileDialog::new().set_title("Where to store match videos");
+                        if !start.is_empty() {
+                            dialog = dialog.set_directory(&start);
+                        }
+                        if let Some(folder) = dialog.pick_folder().await {
+                            onchange.call(folder.path().to_string_lossy().into_owned());
+                        }
+                    });
+                },
+                "Browse…"
+            }
+            if !value.is_empty() {
+                button {
+                    title: "Store them in the data directory",
+                    onclick: move |_| onchange.call(String::new()),
+                    "Default"
+                }
+            }
         }
     }
 }

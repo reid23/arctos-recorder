@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures_util::StreamExt;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use reqwest::{Body, Client, RequestBuilder, StatusCode};
 use stitching::cloud::{self, FileChunk, JobRequest, JobState};
 use stitching::recording::RecordingKey;
@@ -38,8 +38,14 @@ impl Cloud {
     pub async fn put_job(&self, key: &RecordingKey, request: &JobRequest) -> Result<JobState> {
         let body = serde_json::to_vec(request)?;
         let sent = body.len() as u64;
-        self.exchange(self.http.put(self.endpoint(&cloud::job(key))).body(body), sent)
-            .await
+        self.exchange(
+            self.http
+                .put(self.endpoint(&cloud::job(key)))
+                .header(CONTENT_TYPE, "application/json")
+                .body(body),
+            sent,
+        )
+        .await
     }
 
     /// The job's state; `None` if the server doesn't know about it.

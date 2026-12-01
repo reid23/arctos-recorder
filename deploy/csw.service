@@ -8,6 +8,8 @@ ExecStart=/usr/bin/csw
 StateDirectory=csw
 Restart=always
 RestartSec=2
+# Has the kernel kill anything else first if the Pi runs out of memory.
+OOMScoreAdjust=-900
 Environment=RUST_LOG=info
 Environment=LIBCAMERA_IPA_CONFIG_PATH=/usr/share/csw/libcamera
 

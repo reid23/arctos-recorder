@@ -4,7 +4,9 @@
 //! a preview of the size the base station asks for. One thread owns
 //! libcamera and recycles requests. While recording, every second recording
 //! JPEG is also sent live without another encode. While idle, each camera
-//! has a thread encoding every fourth preview frame.
+//! has a thread encoding every fourth preview frame. The right camera's
+//! frames sent live are the ones nearest in time to the left camera's, so the
+//! base station can pair them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -144,6 +146,7 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
     start_all(&mut rigs, requests)?;
 
     let mut stats = [Stats::default(), Stats::default()];
+    let mut picker = PreviewPicker::default();
     let mut focuser = Focuser::default();
     // Preview sizes the cameras couldn't be set up for, which aren't tried
     // again.
@@ -167,7 +170,8 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                 } else {
                     rig::IDLE_PREVIEW_DECIMATION
                 };
-                let preview = complete && request.sequence().is_multiple_of(preview_decimation);
+                let preview = complete
+                    && picker.picks(side, request.sequence(), sensor_nanos, preview_decimation);
                 let job = Job {
                     side,
                     streams: rigs[side.index()].streams,
@@ -234,6 +238,7 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                 focuser.restarting(&mut rigs);
                 start_all(&mut rigs, requests)?;
                 stats = [Stats::default(), Stats::default()];
+                picker = PreviewPicker::default();
             }
             Some(_) => {}
         }
@@ -291,6 +296,38 @@ impl Stats {
             self.dropped = 0;
         }
         dropped as u64
+    }
+}
+
+/// Picks the frames sent live: every `decimation`th of the left camera's,
+/// and the right camera's nearest in time to those. The cameras aren't
+/// synchronized, so their own frame numbers don't line up.
+#[derive(Default)]
+struct PreviewPicker {
+    /// When the left camera's last pick was taken.
+    left_nanos: Option<i64>,
+}
+
+impl PreviewPicker {
+    fn picks(&mut self, side: Side, sequence: u32, sensor_nanos: i64, decimation: u32) -> bool {
+        match side {
+            Side::Left => {
+                let picked = sequence.is_multiple_of(decimation);
+                if picked {
+                    self.left_nanos = Some(sensor_nanos);
+                }
+                picked
+            }
+            Side::Right => {
+                let Some(left_nanos) = self.left_nanos else {
+                    return false;
+                };
+                let frame_nanos = rig::frame_micros() * 1000;
+                let interval_nanos = frame_nanos * i64::from(decimation);
+                let offset = (sensor_nanos - left_nanos).rem_euclid(interval_nanos);
+                offset.min(interval_nanos - offset) < frame_nanos / 2
+            }
+        }
     }
 }
 
@@ -655,4 +692,35 @@ fn compress(
         })
     })??;
     Ok(jpeg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_right_camera_picks_the_frames_nearest_the_left_cameras_picks() {
+        let frame_nanos = rig::frame_micros() * 1000;
+        for (right_sequence_offset, right_phase_nanos) in [(0, 0), (1, 3_000_000), (3, -8_000_000), (2, 8_500_000)] {
+            let mut picker = PreviewPicker::default();
+            let mut left_picks = Vec::new();
+            let mut right_picks = Vec::new();
+            for frame in 0..200_i64 {
+                let left_nanos = frame * frame_nanos;
+                if picker.picks(Side::Left, frame as u32, left_nanos, rig::IDLE_PREVIEW_DECIMATION) {
+                    left_picks.push(left_nanos);
+                }
+                let right_nanos = left_nanos + right_phase_nanos;
+                let right_sequence = (frame + right_sequence_offset) as u32;
+                if picker.picks(Side::Right, right_sequence, right_nanos, rig::IDLE_PREVIEW_DECIMATION) {
+                    right_picks.push(right_nanos);
+                }
+            }
+            assert_eq!(left_picks.len(), 50);
+            assert_eq!(right_picks.len(), 50);
+            for (left, right) in left_picks.iter().zip(&right_picks) {
+                assert!((right - left).abs() < frame_nanos / 2);
+            }
+        }
+    }
 }

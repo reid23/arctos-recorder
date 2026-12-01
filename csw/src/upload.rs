@@ -5,6 +5,8 @@
 //! or memory.
 
 use std::collections::HashSet;
+use std::io::SeekFrom;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -13,12 +15,12 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as AnyhowContext, Result};
-use protocol::{MatchManifest, UploadStart};
-use tokio::io::{AsyncRead, ReadBuf};
+use protocol::{AUDIO_FILE, MatchManifest, Side, UploadStart};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf, Take};
 use tokio::time::Sleep;
 
 use crate::base::BaseStation;
-use crate::recorder::{CLOSED_FILE, ClosedSegments, MANIFEST_FILE};
+use crate::recorder::{CLOSED_FILE, MANIFEST_FILE, StoredMatch, StoredSegment};
 use crate::stats::Pressure;
 
 const RETRY: Duration = Duration::from_secs(10);
@@ -72,33 +74,26 @@ async fn upload_all(
         let Some(match_id) = dir.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
             continue;
         };
-        // Frames still waiting on a confirmation live in `.hold`, not in a match.
-        if match_id.starts_with('.') {
-            continue;
-        };
         if tokio::fs::try_exists(dir.join(MANIFEST_FILE)).await? {
             let bytes = tokio::fs::read(dir.join(MANIFEST_FILE)).await?;
-            let manifest: MatchManifest = serde_json::from_slice(&bytes)?;
+            let stored: StoredMatch = serde_json::from_slice(&bytes)?;
+            let manifest = stored.manifest(match_id);
             tracing::info!("uploading match {}", manifest.match_id);
-            upload_files(base, &manifest, &dir, uploaded, pressure, recording).await?;
+            upload_files(base, &manifest, &stored, &dir, uploaded, pressure, recording).await?;
             base.upload_manifest(&manifest).await?;
             tokio::fs::remove_dir_all(&dir).await?;
             uploaded.retain(|path| !path.starts_with(&dir));
             tracing::info!("uploaded match {}", manifest.match_id);
         } else if tokio::fs::try_exists(dir.join(CLOSED_FILE)).await? {
             let bytes = tokio::fs::read(dir.join(CLOSED_FILE)).await?;
-            let closed: ClosedSegments = serde_json::from_slice(&bytes)?;
-            let manifest = MatchManifest {
-                match_id,
-                audio: closed.audio,
-                segments: closed.segments,
-            };
+            let stored: StoredMatch = serde_json::from_slice(&bytes)?;
+            let manifest = stored.manifest(match_id);
             let pending = manifest.files().any(|(segment, file)| {
                 !uploaded.contains(&dir.join(segment.dir_name()).join(file))
             });
             if pending {
                 tracing::info!("uploading finished segments of match {}", manifest.match_id);
-                upload_files(base, &manifest, &dir, uploaded, pressure, recording).await?;
+                upload_files(base, &manifest, &stored, &dir, uploaded, pressure, recording).await?;
             }
         }
     }
@@ -108,41 +103,60 @@ async fn upload_all(
 async fn upload_files(
     base: &BaseStation,
     manifest: &MatchManifest,
+    stored: &StoredMatch,
     dir: &Path,
     uploaded: &mut HashSet<PathBuf>,
     pressure: &Arc<Mutex<Pressure>>,
     recording: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let files: Vec<_> = manifest
-        .files()
-        .map(|(segment, file)| (segment, file, dir.join(segment.dir_name()).join(file)))
-        .collect();
-    let mut bytes = 0;
-    for (_, _, path) in &files {
-        bytes += tokio::fs::metadata(path)
-            .await
-            .with_context(|| path.display().to_string())?
-            .len();
+    let mut files = Vec::new();
+    for (segment, file) in manifest.files() {
+        let stored_segment = stored
+            .segments
+            .iter()
+            .find(|stored_segment| stored_segment.segment == segment)
+            .expect("the manifest is made from the stored segments");
+        let (path, range) = source(dir, stored_segment, file).await?;
+        files.push((segment, file, dir.join(segment.dir_name()).join(file), path, range));
     }
+    let bytes = files.iter().map(|(_, _, _, _, range)| range.end - range.start).sum();
     if bytes > 0 {
         base.start_upload(&manifest.match_id, &UploadStart { bytes }).await?;
     }
-    for (segment, file, path) in &files {
-        if uploaded.contains(path) {
+    for (segment, file, key, path, range) in files {
+        if uploaded.contains(&key) {
             continue;
         }
-        let reader = Throttled::open(path, Arc::clone(pressure), Arc::clone(recording)).await?;
-        base.upload_file(&manifest.match_id, segment, file, reader)
+        let reader = Throttled::open(&path, range, Arc::clone(pressure), Arc::clone(recording)).await?;
+        base.upload_file(&manifest.match_id, &segment, file, reader)
             .await
-            .with_context(|| format!("upload {}", path.display()))?;
-        uploaded.insert(path.clone());
+            .with_context(|| format!("upload {}", key.display()))?;
+        uploaded.insert(key);
     }
     Ok(())
 }
 
-/// A file whose reads wait while the Pi is short on CPU or memory.
+/// Where a segment's `file` is on the camera: its stretch of the match's
+/// file for a camera, or its own audio file.
+async fn source(dir: &Path, stored: &StoredSegment, file: &str) -> Result<(PathBuf, Range<u64>)> {
+    if file == AUDIO_FILE {
+        let path = dir.join(stored.segment.dir_name()).join(AUDIO_FILE);
+        let length = tokio::fs::metadata(&path)
+            .await
+            .with_context(|| path.display().to_string())?
+            .len();
+        return Ok((path, 0..length));
+    }
+    let side = Side::BOTH
+        .into_iter()
+        .find(|side| side.file_name() == file)
+        .expect("the manifest lists audio and each camera's frames");
+    Ok((dir.join(file), stored.video[side.index()].clone()))
+}
+
+/// A stretch of a file whose reads wait while the Pi is short on CPU or memory.
 struct Throttled {
-    file: tokio::fs::File,
+    file: Take<tokio::fs::File>,
     pressure: Arc<Mutex<Pressure>>,
     recording: Arc<AtomicBool>,
     last_check: Instant,
@@ -151,10 +165,17 @@ struct Throttled {
 }
 
 impl Throttled {
-    async fn open(path: &Path, pressure: Arc<Mutex<Pressure>>, recording: Arc<AtomicBool>) -> Result<Self> {
-        let file = tokio::fs::File::open(path)
+    async fn open(
+        path: &Path,
+        range: Range<u64>,
+        pressure: Arc<Mutex<Pressure>>,
+        recording: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let mut file = tokio::fs::File::open(path)
             .await
             .with_context(|| format!("open {}", path.display()))?;
+        file.seek(SeekFrom::Start(range.start)).await?;
+        let file = file.take(range.end - range.start);
         Ok(Throttled {
             file,
             pressure,
@@ -199,5 +220,22 @@ impl AsyncRead for Throttled {
             self.announced = false;
         }
         Pin::new(&mut self.file).poll_read(context, buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reads_only_its_stretch_of_the_file() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("csw-upload-{}", std::process::id()));
+        tokio::fs::write(&path, b"0123456789").await?;
+        let pressure = Arc::new(Mutex::new(Pressure::new()));
+        let mut reader = Throttled::open(&path, 3..7, pressure, Arc::new(AtomicBool::new(false))).await?;
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).await?;
+        assert_eq!(read, b"3456");
+        Ok(())
     }
 }

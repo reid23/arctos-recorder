@@ -5,6 +5,7 @@
 //! | GET  | [`TIME`] | | [`Timestamp`](crate::Timestamp) |
 //! | PUT  | [`camera`] | [`Registration`](crate::Registration) | 204 |
 //! | POST | [`instructions`] | [`CameraStats`](crate::CameraStats) | [`Instructions`](crate::Instructions) |
+//! | POST | [`waiting_instructions`] | [`CameraStats`](crate::CameraStats) | [`Instructions`](crate::Instructions) once they change, or after [`INSTRUCTIONS_WAIT`] |
 //! | GET  | [`preview`] | WebSocket of [`PreviewMessage`](crate::PreviewMessage)s | |
 //! | PUT  | [`upload`] | [`UploadStart`](crate::UploadStart) | 204 |
 //! | PUT  | [`recording_file`] | raw file contents | 204 |
@@ -13,6 +14,8 @@
 //! Cameras find the base station by broadcasting [`DISCOVERY_BEACON`] to UDP
 //! port [`DISCOVERY_PORT`]; the base station answers with
 //! [`DISCOVERY_REPLY`] from the address it serves the API on.
+
+use std::time::Duration;
 
 use crate::Segment;
 
@@ -39,6 +42,16 @@ pub fn camera(camera: &str) -> String {
 
 pub fn instructions(camera: &str) -> String {
     format!("/api/cameras/{camera}/instructions")
+}
+
+/// The longest the base station holds a [`waiting_instructions`] request
+/// for the camera's directive to change.
+pub const INSTRUCTIONS_WAIT: Duration = Duration::from_secs(1);
+
+/// [`instructions`], answered as soon as the camera's directive changes, so a
+/// point's start reaches it without waiting for its next poll.
+pub fn waiting_instructions(camera: &str) -> String {
+    format!("{}?wait=true", instructions(camera))
 }
 
 pub fn preview(camera: &str) -> String {

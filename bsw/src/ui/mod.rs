@@ -2,14 +2,15 @@
 //! changes; all I/O happens in the backend.
 //!
 //! The window is split into panes, opened and closed from the Window menu:
-//! Performance on the far left, then Cameras, then Settings and Jobs
-//! stacked on the right. Cameras are calibrated in windows of their own
+//! Performance and Logs stacked on the far left, then Cameras, then
+//! Settings and Jobs stacked on the right. Cameras are calibrated in windows of their own
 //! (see [`calibration`]).
 
 mod calibration;
 mod cameras;
 mod controls;
 mod jobs;
+mod logs;
 mod network;
 mod performance;
 mod settings;
@@ -32,6 +33,7 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use crate::hub::Hub;
+use crate::logs::Logs;
 use crate::settings::{Panes, Stitching};
 
 const STYLE: &str = include_str!("style.css");
@@ -52,7 +54,7 @@ thread_local! {
     static PANE_ITEMS: RefCell<Vec<(Pane, CheckMenuItem)>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn launch(hub: Arc<Hub>, runtime: Handle) {
+pub fn launch(hub: Arc<Hub>, logs: Arc<Logs>, runtime: Handle) {
     let window = WindowBuilder::new()
         .with_title("Arctos Recorder")
         .with_inner_size(LogicalSize::new(1280.0, 900.0));
@@ -69,6 +71,7 @@ pub fn launch(hub: Arc<Hub>, runtime: Handle) {
     dioxus::LaunchBuilder::desktop()
         .with_cfg(config)
         .with_context(hub)
+        .with_context(logs)
         .with_context(runtime)
         .launch(App);
 }
@@ -148,15 +151,17 @@ enum Pane {
     Jobs,
     Settings,
     Performance,
+    Logs,
 }
 
 impl Pane {
-    const ALL: [Pane; 5] = [
+    const ALL: [Pane; 6] = [
         Pane::Cameras,
         Pane::Network,
         Pane::Jobs,
         Pane::Settings,
         Pane::Performance,
+        Pane::Logs,
     ];
 
     fn title(self) -> &'static str {
@@ -166,6 +171,7 @@ impl Pane {
             Pane::Jobs => "Jobs",
             Pane::Settings => "Settings",
             Pane::Performance => "Performance",
+            Pane::Logs => "Logs",
         }
     }
 
@@ -176,6 +182,7 @@ impl Pane {
             Pane::Jobs => "jobs",
             Pane::Settings => "settings",
             Pane::Performance => "performance",
+            Pane::Logs => "logs",
         }
     }
 
@@ -186,6 +193,7 @@ impl Pane {
             Pane::Jobs => "pane-jobs",
             Pane::Settings => "pane-settings",
             Pane::Performance => "pane-performance",
+            Pane::Logs => "pane-logs",
         }
     }
 
@@ -196,6 +204,7 @@ impl Pane {
             Pane::Jobs => &mut panes.jobs,
             Pane::Settings => &mut panes.settings,
             Pane::Performance => &mut panes.performance,
+            Pane::Logs => &mut panes.logs,
         }
     }
 
@@ -206,6 +215,7 @@ impl Pane {
             Pane::Jobs => panes.jobs,
             Pane::Settings => panes.settings,
             Pane::Performance => panes.performance,
+            Pane::Logs => panes.logs,
         }
     }
 }
@@ -250,16 +260,25 @@ fn App() -> Element {
     // Pane sizes while a splitter is dragged; saved when it is let go.
     let mut resized = use_signal(|| None::<Panes>);
     let mut workspace = use_signal(|| None::<Rc<MountedData>>);
+    let mut left = use_signal(|| None::<Rc<MountedData>>);
     let mut column = use_signal(|| None::<Rc<MountedData>>);
     let mut side = use_signal(|| None::<Rc<MountedData>>);
 
     let panes = resized().unwrap_or(settings.read().panes);
     let closable = open_count(&panes) > 1;
+    let left_open = panes.performance || panes.logs;
+    let both_left = panes.performance && panes.logs;
+    let (performance_flex, logs_flex) = if both_left {
+        (panes.performance_share, 1.0 - panes.performance_share)
+    } else {
+        (1.0, 1.0)
+    };
     let column_open = panes.cameras || panes.network;
     let both_column = panes.cameras && panes.network;
     let cameras_flex = if both_column { panes.cameras_share } else { 1.0 };
     let network_flex = if both_column { 1.0 - panes.cameras_share } else { 1.0 };
     let side_open = panes.settings || panes.jobs;
+    let left_alone = !column_open && !side_open;
     let both_side_panes = panes.settings && panes.jobs;
     let (settings_flex, jobs_flex) = if both_side_panes {
         (panes.settings_share, 1.0 - panes.settings_share)
@@ -276,6 +295,7 @@ fn App() -> Element {
                     s.panes.settings_share = sizes.settings_share;
                     s.panes.camera_width = sizes.camera_width;
                     s.panes.performance_width = sizes.performance_width;
+                    s.panes.performance_share = sizes.performance_share;
                     s.panes.cameras_share = sizes.cameras_share;
                 });
             }
@@ -295,13 +315,18 @@ fn App() -> Element {
         match splitter {
             Splitter::Side => {
                 let width = area.max_x() - WORKSPACE_PADDING - point.x;
-                let performance = if panes.performance { panes.performance_width } else { 0.0 };
-                sizes.side_width = width.clamp(MIN_PANE_SIZE, widest(performance));
+                let left_width = if left_open { panes.performance_width } else { 0.0 };
+                sizes.side_width = width.clamp(MIN_PANE_SIZE, widest(left_width));
             }
             Splitter::Performance => {
                 let width = point.x - area.min_x() - WORKSPACE_PADDING;
                 let side = if column_open && side_open { panes.side_width } else { 0.0 };
                 sizes.performance_width = width.clamp(MIN_PANE_SIZE, widest(side));
+            }
+            Splitter::Logs => {
+                let share = (point.y - area.min_y()) / area.height();
+                let least = (MIN_PANE_SIZE / area.height()).min(0.5);
+                sizes.performance_share = share.clamp(least, 1.0 - least);
             }
             Splitter::Network => {
                 let share = (point.y - area.min_y()) / area.height();
@@ -322,7 +347,7 @@ fn App() -> Element {
     let workspace_class = match dragging().map(|drag| drag.splitter) {
         None => "workspace",
         Some(Splitter::Side | Splitter::Performance) => "workspace dragging columns",
-        Some(Splitter::Settings | Splitter::Network) => "workspace dragging rows",
+        Some(Splitter::Settings | Splitter::Network | Splitter::Logs) => "workspace dragging rows",
         Some(Splitter::CameraCorner) => "workspace dragging corner",
     };
     rsx! {
@@ -336,14 +361,35 @@ fn App() -> Element {
                 let mut finish_drag = finish_drag.clone();
                 move |_| finish_drag()
             },
-            if panes.performance {
-                PaneFrame {
-                    pane: Pane::Performance,
-                    closable,
-                    style: if closable { "width: {panes.performance_width}px" } else { "flex: 1" },
-                    performance::Performance {}
+            if left_open {
+                div {
+                    class: "left-column",
+                    style: if left_alone { "flex: 1" } else { "width: {panes.performance_width}px" },
+                    onmounted: move |e| left.set(Some(e.data())),
+                    if panes.performance {
+                        PaneFrame {
+                            pane: Pane::Performance,
+                            closable,
+                            style: "flex: {performance_flex}",
+                            performance::Performance {}
+                        }
+                    }
+                    if both_left {
+                        div {
+                            class: "splitter rows",
+                            onmousedown: move |_| start_drag(dragging, Splitter::Logs, left()),
+                        }
+                    }
+                    if panes.logs {
+                        PaneFrame {
+                            pane: Pane::Logs,
+                            closable,
+                            style: "flex: {logs_flex}",
+                            logs::LogsPane {}
+                        }
+                    }
                 }
-                if closable {
+                if !left_alone {
                     div {
                         class: "splitter columns",
                         onmousedown: move |_| start_drag(dragging, Splitter::Performance, workspace()),
@@ -431,8 +477,10 @@ struct Drag {
 enum Splitter {
     /// Between Cameras and the Settings/Jobs column.
     Side,
-    /// Right of Performance.
+    /// Right of the column holding Performance and Logs.
     Performance,
+    /// Between Performance and Logs.
+    Logs,
     /// Between Cameras and Network Usage.
     Network,
     /// Between Settings and Jobs.

@@ -14,6 +14,7 @@ mod fields;
 mod hub;
 mod jobs;
 mod live;
+mod logs;
 mod network;
 mod performance;
 mod restream;
@@ -27,18 +28,27 @@ use anyhow::{Context, Result};
 use arctos::Arctos;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::account::Account;
 use crate::hub::{Hub, Paths};
 use crate::jobs::Order;
+use crate::logs::{Collector, Logs};
 use crate::settings::Settings;
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,naga=warn".into()),
-        )
+    let logs = Arc::new(Logs::default());
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,naga=warn".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .with(Collector(logs.clone()))
         .init();
+    let report_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panicked: {info}");
+        report_panic(info);
+    }));
 
     let root = dirs::data_local_dir()
         .context("no data directory")?
@@ -55,7 +65,7 @@ fn main() -> Result<()> {
 
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.spawn(backend(hub.clone(), jobs));
-    ui::launch(hub, runtime.handle().clone());
+    ui::launch(hub, logs, runtime.handle().clone());
     Ok(())
 }
 

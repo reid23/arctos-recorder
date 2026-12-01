@@ -19,6 +19,7 @@ printf '%s\n' "$software_id" > "$work/software-id"
 install -Dm644 "$work/software-id" "$root/usr/share/csw/software-id"
 install -Dm644 deploy/csw.service "$root/usr/lib/systemd/system/csw.service"
 install -Dm644 deploy/calibration.json "$root/usr/share/csw/calibration.json"
+install -Dm644 deploy/pi/journald.conf "$root/usr/lib/systemd/journald.conf.d/50-csw-persistent.conf"
 
 # The cameras' tuning, without temporal denoise: it has the ISP, which both
 # cameras share, read and write a whole extra frame for each one, so they

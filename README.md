@@ -103,30 +103,34 @@ The system looks like this:
 
 The full hardware BOM is as follows:
 
-| part | qty | cost (ea) | source |
-|------|-----|-----------|--------|
-|Pi 5 2GB|1/field|77.50|[PiShop](https://www.pishop.us/product/raspberry-pi-5-2gb/)|
-|Pi 5 PoE HAT|1/field|20.95|[PiShop](https://www.pishop.us/product/poe-hat-g-compatible-with-raspberry-pi-5-cm5-5v-5a-output-802-3af-at/)|
-|wide angle CSI camera|2/field|30.00|[Amazon](https://www.amazon.com/dp/B0C5D97DRJ)|
-|RPi active cooler|1/field|5.00|[DigiKey](https://www.digikey.com/en/products/detail/raspberry-pi/SC1148/21658255)|
-|USB microphone|1/field|8.99|[Amazon](https://a.co/d/05wimx7k)|
-|100ft ethernet cable|1/field|21.99|[Amazon](https://a.co/d/095YrWB3)|
-|2.7m tripod|1/field|28.99|[Amazon](https://a.co/d/0ddiRQrY)|
-|M3x12mm screw|5/field|0.0587|[McMaster](https://www.mcmaster.com/91290A500/)|
-|M2x12mm screw|8/field|0.0587|[McMaster](https://www.mcmaster.com/91292A834/)|
-|M2 hex nut|8/field|0.0306|[McMaster](https://www.mcmaster.com/90591A265/)|
-|M2 washer|8/field|0.0272|[McMaster](https://www.mcmaster.com/93475A195/)|
-|1/4"-#20 heat-set threaded insert|1/field|0.25|[Amazon](https://a.co/d/0e3IGgWV)|
-|8-port 120W PoE Switch|1|39.99|[Amazon](https://a.co/d/02OrRrvX)|
+| part                              | qty     | cost (ea) | source                                                                                                        |
+|-----------------------------------|---------|-----------|---------------------------------------------------------------------------------------------------------------|
+| Pi 5 1GB                          | 1/field | 45.00     | [PiShop](https://www.pishop.us/product/raspberry-pi-5-1gb/)                                                   |
+| Pi 5 PoE HAT                      | 1/field | 20.95     | [PiShop](https://www.pishop.us/product/poe-hat-g-compatible-with-raspberry-pi-5-cm5-5v-5a-output-802-3af-at/) |
+| wide angle CSI camera             | 2/field | 30.00     | [Amazon](https://www.amazon.com/dp/B0C5D97DRJ)                                                                |
+| RPi active cooler                 | 1/field | 5.00      | [DigiKey](https://www.digikey.com/en/products/detail/raspberry-pi/SC1148/21658255)                            |
+| USB microphone                    | 1/field | 8.99      | [Amazon](https://a.co/d/05wimx7k)                                                                             |
+| NVMe HAT                          | 1/field | 11.12     | [Amazon](https://a.co/d/0exWcgS4)                                                                             |
+| NVMe SSD                          | 1/field | 26.39     | [Amazon](https://a.co/d/00IxWbQR)                                                                             |
+| 100ft ethernet cable              | 1/field | 21.99     | [Amazon](https://a.co/d/095YrWB3)                                                                             |
+| 2.7m tripod                       | 1/field | 28.99     | [Amazon](https://a.co/d/0ddiRQrY)                                                                             |
+| M3x12mm cap head screw            | 4/field | 0.0587    | [McMaster](https://www.mcmaster.com/91290A500/)                                                               |
+| M3x12mm flat head screw           | 4/field | 0.0363    | [McMaster](https://www.mcmaster.com/91420A122/)                                                               |
+| M2x12mm screw                     | 8/field | 0.0587    | [McMaster](https://www.mcmaster.com/91292A834/)                                                               |
+| M2 hex nut                        | 8/field | 0.0306    | [McMaster](https://www.mcmaster.com/90591A265/)                                                               |
+| M2 washer                         | 8/field | 0.0272    | [McMaster](https://www.mcmaster.com/93475A195/)                                                               |
+| 1/4"-#20 heat-set threaded insert | 1/field | 0.25      | [Amazon](https://a.co/d/0e3IGgWV)                                                                             |
+| M3 heat-set threaded insert       | 1/field | 0.0699    | [Amazon](https://a.co/d/0cErWww3)                                                                             |
+| printed enclosure parts           | 1/field | 3.00      | 3dp, ~125g                                                                                                    |
+| 8-port 120W PoE Switch            | 1       | 39.99     | [Amazon](https://a.co/d/02OrRrvX)                                                                             |
 
-plus 3D printed components (CAD coming soon). These are all the prices 
+CAD for printed components coming soon. These are all the prices 
 that I bought the parts at; they may have changed since.
 
-This gives a theoretical BOM cost of $224.89 per field, plus the 
-39.99 PoE switch. Including taxes and shipping, this is slightly over
-the target budget, but not by that much! I am also currently 
-investigating the feasibility of using a 1GB Pi 5, which cut would 
-costs by $32.50 per field and bring the project safely under budget.
+This gives a theoretical BOM cost of $233.06 per field, plus the
+$39.99 PoE switch. This is technically under budget; it doesn't
+include taxes or shipping and assumes fasteners have no MOQ, but
+that's close enough for me.
 
 The stated budget *was* set kind of arbitrarily, but having a goal makes 
 sure scope and cost creep don't get the best of me.
@@ -279,7 +283,11 @@ network access the first time bsw runs.
 In the app's Settings, sign in with Arctos (as an organizer of the
 tournament) and enter the tournament slug. Cameras show up under Cameras
 while they are on the network; assign each a field and it records that
-field's matches. When a match ends the camera uploads its recording, and
+field's matches. A camera keeps recording a match until it hears the
+match ended; if it records one its field isn't (say the base station
+restarted and missed the end), its box says so, and Stop recording
+finishes it with the points it knows. When a match ends the camera
+uploads its recording, and
 the base station stitches it (or has the cloud server stitch it) and
 uploads it to the match on Arctos (see Jobs). One recording can be
 stitched while another uploads, and stitching gives way to the live
@@ -314,11 +322,20 @@ points** and **After points** are how much of what happens around each
 point the videos include. The cameras hold every frame for **Camera
 buffer** before keeping or discarding it, so it has to be longer than
 Before points by however long Arctos takes to tell them a point has
-started; a longer one takes more of their memory.
+started (each camera's **Point delay** in Performance: the base station
+reads the scoreboard twice a second, keeps its clock matched to Arctos's
+the way referees' phones do, and hands a new point to the cameras at once);
+a longer one
+takes more of their memory. Before points is kept shorter than Camera
+buffer; they default to 3 and 6 seconds.
 
 Window > Performance opens a pane on the left showing this computer's
 CPU, memory and NVIDIA GPU use, and each online camera's CPU, memory,
-temperature and the share of frames it lost over the last 10 seconds.
+disk, temperature, how late the start of a point typically reaches it,
+and the share of frames it lost over the last 10 seconds.
+Window > Logs shows the app's recent log output below it, newest first,
+to search by several terms at once; the packaged app's output appears nowhere
+else.
 
 The scoreboard overlay is drawn onto the stitched videos and live
 previews wherever they are stitched. Recordings use Arctos's renderings

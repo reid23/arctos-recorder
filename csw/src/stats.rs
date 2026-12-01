@@ -1,15 +1,21 @@
 //! What the camera reports about itself with each poll for instructions:
-//! the Pi's CPU, memory and temperature, how many frames each camera
-//! dropped, where autofocusing put the lenses, and the network link that
-//! reaches the base station.
+//! the Pi's CPU, memory, disk and temperature, how many frames each camera
+//! dropped, the match being recorded and how far back its footage held in
+//! memory reaches, where autofocusing put the lenses, and the network link
+//! that reaches the base station.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use std::ffi::CString;
 use std::net::Ipv4Addr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use protocol::{AutofocusOutcome, CameraStats, FrameCounts, Link, Memory, Side};
 use tokio::sync::watch;
+
+use crate::recorder::OpenMatch;
 
 const CPU_TIMES_FILE: &str = "/proc/stat";
 const MEMORY_FILE: &str = "/proc/meminfo";
@@ -59,15 +65,25 @@ impl FrameCounters {
 pub struct Reporter {
     counters: Arc<FrameCounters>,
     autofocus: watch::Receiver<Option<AutofocusOutcome>>,
+    open_match: watch::Receiver<Option<OpenMatch>>,
+    /// Where recordings are kept, whose disk is reported.
+    recordings: PathBuf,
     /// When last reported, to measure the CPU's use since.
     cpu_times: Option<CpuTimes>,
 }
 
 impl Reporter {
-    pub fn new(counters: Arc<FrameCounters>, autofocus: watch::Receiver<Option<AutofocusOutcome>>) -> Reporter {
+    pub fn new(
+        counters: Arc<FrameCounters>,
+        autofocus: watch::Receiver<Option<AutofocusOutcome>>,
+        open_match: watch::Receiver<Option<OpenMatch>>,
+        recordings: PathBuf,
+    ) -> Reporter {
         Reporter {
             counters,
             autofocus,
+            open_match,
+            recordings,
             cpu_times: read_cpu_times(),
         }
     }
@@ -79,16 +95,18 @@ impl Reporter {
             .zip(cpu_times)
             .and_then(|(before, now)| now.busy_share_since(&before));
         self.cpu_times = cpu_times;
+        let open_match = self.open_match.borrow().clone();
         CameraStats {
             cpu,
-            memory: std::fs::read_to_string(MEMORY_FILE)
-                .ok()
-                .and_then(|text| parse_memory(&text)),
+            memory: read_memory(),
+            disk: read_disk(&self.recordings),
             temperature: std::fs::read_to_string(TEMPERATURE_FILE)
                 .ok()
                 .and_then(|text| parse_temperature(&text)),
             frames: self.counters.totals(),
             autofocus: *self.autofocus.borrow(),
+            buffer: open_match.as_ref().map(|open_match| open_match.window),
+            recording: open_match.map(|open_match| open_match.match_id),
             link: read_link(base_url),
         }
     }
@@ -133,6 +151,35 @@ fn host_address(url: &str) -> Option<Ipv4Addr> {
 fn link_speed(text: &str) -> Option<u32> {
     let speed: i64 = text.trim().parse().ok()?;
     (speed > 0).then_some(speed as u32)
+}
+
+fn read_memory() -> Option<Memory> {
+    parse_memory(&std::fs::read_to_string(MEMORY_FILE).ok()?)
+}
+
+/// Bytes in use on the disk holding `path`, out of what it can hold.
+fn read_disk(path: &Path) -> Option<Memory> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a valid C string and `disk` is written by a
+    // successful call before it is read.
+    if unsafe { libc::statvfs(path.as_ptr(), disk.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded.
+    let disk = unsafe { disk.assume_init() };
+    let block = disk.f_frsize as u64;
+    let total = disk.f_blocks as u64 * block;
+    Some(Memory {
+        used: total - disk.f_bavail as u64 * block,
+        total,
+    })
+}
+
+/// Bytes the kernel estimates it could hand out without swapping.
+pub fn available_memory() -> Option<u64> {
+    let memory = read_memory()?;
+    Some(memory.total - memory.used)
 }
 
 fn read_cpu_times() -> Option<CpuTimes> {
@@ -219,10 +266,7 @@ impl Pressure {
             .and_then(|(before, now)| now.busy_share_since(&before));
         self.cpu = cpu_times;
         let cpu = busy.is_some_and(|share| share >= UPLOAD_CPU_LIMIT);
-        let memory = std::fs::read_to_string(MEMORY_FILE)
-            .ok()
-            .and_then(|text| parse_memory(&text))
-            .is_some_and(|memory| memory.total.saturating_sub(memory.used) < UPLOAD_MEMORY_FLOOR);
+        let memory = available_memory().is_some_and(|available| available < UPLOAD_MEMORY_FLOOR);
         cpu || memory
     }
 }

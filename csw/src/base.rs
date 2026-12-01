@@ -96,12 +96,15 @@ impl BaseStation {
         Ok(())
     }
 
+    /// The base station's instructions, answered as soon as they change or
+    /// after [`api::INSTRUCTIONS_WAIT`]; at once by base stations that don't
+    /// wait.
     pub async fn instructions(&self, stats: &CameraStats) -> Result<Instructions> {
         Ok(self
             .http
-            .post(self.endpoint(&api::instructions(&self.camera)))
+            .post(self.endpoint(&api::waiting_instructions(&self.camera)))
             .json(stats)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(api::INSTRUCTIONS_WAIT + REQUEST_TIMEOUT)
             .send()
             .await?
             .error_for_status()?

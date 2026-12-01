@@ -30,7 +30,6 @@ use protocol::{
     DEFAULT_RECORD_QUALITY, Directive, Focus, Margins, Registration, Timestamp, rig,
 };
 use tokio::sync::{Notify, watch};
-use tokio::time::MissedTickBehavior;
 use tracing_subscriber::EnvFilter;
 
 use crate::base::BaseStation;
@@ -41,6 +40,9 @@ use crate::stats::{FrameCounters, Reporter};
 
 const SOFTWARE_ID_FILE: &str = "/usr/share/csw/software-id";
 
+/// The least time between polls for instructions that bring nothing new.
+/// The base station holds a poll until there is news, so this only paces
+/// one that answers at once.
 const POLL: Duration = Duration::from_secs(1);
 const RESYNC: Duration = Duration::from_secs(300);
 /// How long instruction polls may fail before the camera looks for the base
@@ -81,6 +83,11 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
+    // Hands each freed frame straight back to the kernel instead of keeping
+    // it for reuse, so the memory the kernel reports available, which the
+    // recorder sizes its window by, includes what csw no longer holds.
+    // SAFETY: called before any other thread starts.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10) };
 
     let camera = std::fs::read_to_string("/proc/sys/kernel/hostname")?
         .trim()
@@ -107,12 +114,14 @@ async fn main() -> Result<()> {
 
     let recordings = args.data_dir.join("recordings");
     std::fs::create_dir_all(&recordings)?;
+    let recordings_dir = recordings.clone();
     let recording = Arc::new(AtomicBool::new(false));
     let capturing_audio = Arc::new(AtomicBool::new(false));
     let uploads = Arc::new(Notify::new());
     let (inputs, inputs_rx) = bounded(RECORDER_INPUTS);
     let (margins, margins_rx) = watch::channel(DEFAULT_MARGINS);
     let (buffer, buffer_rx) = watch::channel(DEFAULT_BUFFER);
+    let (open_match, open_match_rx) = watch::channel(None);
     Recorder {
         root: recordings.clone(),
         audio: capturing_audio.clone(),
@@ -120,6 +129,7 @@ async fn main() -> Result<()> {
         uploads: uploads.clone(),
         margins: margins_rx,
         buffer: buffer_rx,
+        open_match,
     }
     .spawn(inputs_rx);
     let (audio_device, audio_device_rx) = watch::channel(DEFAULT_AUDIO_DEVICE.to_owned());
@@ -179,7 +189,7 @@ async fn main() -> Result<()> {
         buffer,
         recording,
     };
-    let reporter = Reporter::new(counters, autofocus_rx);
+    let reporter = Reporter::new(counters, autofocus_rx, open_match_rx, recordings_dir);
     follow_instructions(
         &base,
         discover,
@@ -266,17 +276,17 @@ async fn follow_instructions(
     controlled: Controlled,
     mut reporter: Reporter,
 ) -> Result<()> {
-    let mut ticker = tokio::time::interval(POLL);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut current = Directive::Idle;
     let mut confirmed_at = Timestamp(0);
     let mut synced = Instant::now();
     let mut lost_at: Option<Instant> = None;
     loop {
-        ticker.tick().await;
+        let polled = tokio::time::Instant::now();
+        let mut news = false;
         match base.instructions(&reporter.stats(&base.url())).await {
             Ok(instructions) => {
                 lost_at = None;
+                news = instructions.directive != current;
                 if instructions.directive != current || instructions.confirmed_at != confirmed_at {
                     controlled.recorder.send(Input::Guide {
                         directive: instructions.directive.clone(),
@@ -331,6 +341,9 @@ async fn follow_instructions(
                     }
                 }
             }
+        }
+        if !news {
+            tokio::time::sleep_until(polled + POLL).await;
         }
         if synced.elapsed() > RESYNC && !controlled.recording.load(Ordering::Relaxed) {
             if let Err(error) = base.sync_clock(clock).await {

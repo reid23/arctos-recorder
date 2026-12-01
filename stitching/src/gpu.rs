@@ -21,6 +21,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -1065,13 +1066,29 @@ impl Stitcher {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.gpu
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .context("waiting for the GPU")?;
+        // A lost completion signal used to leave this wait running forever,
+        // which froze every recording behind it.
+        let mut waited = Duration::ZERO;
+        let wait = Duration::from_secs(5);
+        loop {
+            match self.gpu.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission.clone()),
+                timeout: Some(wait),
+            }) {
+                Ok(_) => break,
+                Err(wgpu::PollError::Timeout) => {
+                    waited += wait;
+                    tracing::warn!(
+                        seconds = waited.as_secs(),
+                        "still waiting for a stitched frame"
+                    );
+                    if waited >= Duration::from_secs(60) {
+                        bail!("the GPU did not finish a frame");
+                    }
+                }
+                Err(error) => return Err(error).context("waiting for the GPU"),
+            }
+        }
         receiver
             .recv()
             .context("the GPU dropped a frame")?

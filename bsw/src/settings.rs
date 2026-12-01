@@ -144,6 +144,16 @@ impl RecordingSettings {
     /// In seconds. The buffer takes about 16 MB of a camera's memory a
     /// second at the default JPEG quality.
     pub const BUFFERS: RangeInclusive<f64> = 1.0..=6.0;
+    /// In seconds: the finest step the margins and buffer are set in, and
+    /// the least the buffer exceeds the margin before points by, as the
+    /// start of a point reaches the cameras late.
+    pub const STEP: f64 = 0.5;
+
+    /// Keeps the margin before points shorter than the buffer.
+    pub fn keep_before_within_buffer(&mut self) {
+        let longest = self.buffer.saturating_sub(Duration::from_secs_f64(Self::STEP));
+        self.margins.before = self.margins.before.min(longest);
+    }
 }
 
 impl Default for RecordingSettings {
@@ -165,6 +175,7 @@ pub struct Panes {
     pub jobs: bool,
     pub settings: bool,
     pub performance: bool,
+    pub logs: bool,
     pub network: bool,
     /// Cameras' share of the column's height when Network Usage is open too.
     #[serde(default = "default_cameras_share")]
@@ -176,8 +187,11 @@ pub struct Panes {
     pub settings_share: f64,
     /// Width in pixels of each camera's box in Cameras.
     pub camera_width: f64,
-    /// Width in pixels of Performance, on the left.
+    /// Width in pixels of the column on the left holding Performance and
+    /// Logs.
     pub performance_width: f64,
+    /// Performance's share of that column's height, when Logs is open too.
+    pub performance_share: f64,
 }
 
 fn default_cameras_share() -> f64 {
@@ -191,12 +205,14 @@ impl Default for Panes {
             jobs: false,
             settings: false,
             performance: false,
+            logs: false,
             network: false,
             cameras_share: default_cameras_share(),
             side_width: 380.0,
             settings_share: 0.5,
             camera_width: 480.0,
             performance_width: 260.0,
+            performance_share: 0.5,
         }
     }
 }
@@ -270,6 +286,38 @@ impl RigSetup {
 }
 
 impl Settings {
+    /// What differs in `after`, as `path: before -> after` lines for the
+    /// log. Secrets are left out, and so is the window's layout.
+    pub fn changes_to(&self, after: &Settings) -> Vec<String> {
+        fn walk(path: &str, before: &serde_json::Value, after: &serde_json::Value, changes: &mut Vec<String>) {
+            if before == after {
+                return;
+            }
+            if let (serde_json::Value::Object(before), serde_json::Value::Object(after)) = (before, after) {
+                let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+                for key in keys {
+                    let path = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                    let null = serde_json::Value::Null;
+                    walk(&path, before.get(key).unwrap_or(&null), after.get(key).unwrap_or(&null), changes);
+                }
+                return;
+            }
+            let secret = ["token", "stream_key"].iter().any(|name| path.ends_with(name));
+            if secret {
+                changes.push(format!("{path} changed"));
+            } else {
+                changes.push(format!("{path}: {before} -> {after}"));
+            }
+        }
+        let (Ok(before), Ok(after)) = (serde_json::to_value(self), serde_json::to_value(after)) else {
+            return Vec::new();
+        };
+        let mut changes = Vec::new();
+        walk("", &before, &after, &mut changes);
+        changes.retain(|change| !change.starts_with("panes."));
+        changes
+    }
+
     /// Where match videos go. A blank [`Settings::recordings_dir`] keeps them
     /// in `data_dir/recordings`.
     pub fn recordings_directory(&self, data_dir: &Path) -> PathBuf {
@@ -291,6 +339,7 @@ impl Settings {
         settings.live.camera_quality = settings.live.camera_quality.min(DEFAULT_PREVIEW_QUALITY);
         settings.recording.buffer =
             settings.recording.buffer.min(Duration::from_secs_f64(*RecordingSettings::BUFFERS.end()));
+        settings.recording.keep_before_within_buffer();
         Ok(settings)
     }
 
@@ -359,6 +408,17 @@ mod tests {
     use stitching::geometry::{DEFAULT_FOCUS, Lens, magnification};
 
     use super::*;
+
+    #[test]
+    fn changes_name_each_setting_changed_but_not_secrets_or_panes() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.stitching = Stitching::Cloud;
+        after.cloud.token = "secret".to_owned();
+        after.panes.side_width += 10.0;
+        let changes = before.changes_to(&after);
+        assert_eq!(changes, ["cloud.token changed", "stitching: \"local\" -> \"cloud\""]);
+    }
 
     #[test]
     fn stitching_follows_where_the_lenses_are_held() {

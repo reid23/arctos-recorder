@@ -133,11 +133,11 @@ pub const DEFAULT_RECORD_QUALITY: u8 = 80;
 pub const DEFAULT_PREVIEW_QUALITY: u8 = 50;
 /// The footage cameras keep around each point unless told otherwise.
 pub const DEFAULT_MARGINS: Margins = Margins {
-    before: Duration::from_secs(10),
-    after: Duration::from_secs(10),
+    before: Duration::from_secs(3),
+    after: Duration::from_secs(3),
 };
-/// How long cameras keep undecided frames in memory unless told otherwise
-/// (see [`Instructions::buffer`]). Older undecided frames spill to disk.
+/// How long cameras keep frames in memory unless told otherwise (see
+/// [`Instructions::buffer`]).
 pub const DEFAULT_BUFFER: Duration = Duration::from_secs(6);
 
 /// What the base station currently wants a camera to do, polled at 1 Hz.
@@ -159,8 +159,11 @@ pub struct Instructions {
     pub preview_quality: u8,
     pub focus: Focus,
     pub margins: Margins,
-    /// How long undecided frames stay in memory. Older ones are kept on disk
-    /// until a confirmation says whether they fall in a point.
+    /// How long frames wait in memory before they are kept or discarded, so
+    /// a point that starts late still gets the margin before it. Cameras
+    /// with less memory to spare keep less (see [`CameraStats::buffer`]).
+    /// Frames no confirmation has reached by then are written, and cut out
+    /// again if one puts them outside every point.
     pub buffer: Duration,
     /// How the rig is set up (a `bsw` `RigSetup`: its calibration, view,
     /// blend, and so on), for the camera to keep and send back in
@@ -193,17 +196,28 @@ pub enum Focus {
 
 /// How a camera is doing, sent with each poll for its instructions. Each
 /// value is `None` if the camera couldn't tell.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraStats {
     /// Share of the CPU's time in use since the last poll, from 0 to 1.
     pub cpu: Option<f64>,
     pub memory: Option<Memory>,
+    /// Of the disk recordings are kept on.
+    #[serde(default)]
+    pub disk: Option<Memory>,
     /// Of the CPU, in degrees Celsius.
     pub temperature: Option<f64>,
     /// Since the camera software started, indexed by [`Side::index`].
     pub frames: [FrameCounts; 2],
     /// The last autofocus asked for since the camera software started.
     pub autofocus: Option<AutofocusOutcome>,
+    /// How far back the frames waiting in memory reach while the camera
+    /// records: at most [`Instructions::buffer`]. `None` while it isn't
+    /// recording.
+    #[serde(default)]
+    pub buffer: Option<Duration>,
+    /// The match being recorded, if any.
+    #[serde(default)]
+    pub recording: Option<String>,
     /// The link the camera reaches the base station on, if it could be read.
     #[serde(default)]
     pub link: Option<Link>,
@@ -231,7 +245,7 @@ pub struct AutofocusOutcome {
     pub lens_positions: [Option<f32>; 2],
 }
 
-/// Bytes of memory.
+/// Bytes in use, of memory or of a disk, out of the total.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memory {
     pub used: u64,
@@ -270,7 +284,8 @@ impl Span {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Directive {
     /// No match is in progress. Ignored while one is open: a match ends only
-    /// through [`Directive::Finalize`] or because another match starts.
+    /// through [`Directive::Finalize`], [`Directive::Stop`] or because another
+    /// match starts.
     Idle,
     /// Keep footage near any of `play`. A different open match is finished
     /// first; footage that `play` does not cover is left for the new one.
@@ -278,6 +293,21 @@ pub enum Directive {
     /// The match is over. Finish it, keeping `play`. A repeat for a match
     /// that is no longer open is ignored, so losing one poll still ends it.
     Finalize { match_id: String, play: Vec<Span> },
+    /// The operator stopped the match. Finish it now, keeping the points the
+    /// camera already knows. Ignored unless it is the open match.
+    Stop { match_id: String },
+}
+
+impl Directive {
+    /// The match it is about; `None` for [`Directive::Idle`].
+    pub fn match_id(&self) -> Option<&str> {
+        match self {
+            Directive::Idle => None,
+            Directive::Record { match_id, .. }
+            | Directive::Finalize { match_id, .. }
+            | Directive::Stop { match_id } => Some(match_id),
+        }
+    }
 }
 
 /// One contiguous run of frames, stored as a directory named after its start

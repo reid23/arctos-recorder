@@ -19,7 +19,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use protocol::{Span, Timestamp};
-use reqwest::header::{CONTENT_TYPE, DATE, HeaderMap, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,6 +28,9 @@ use tokio::io::AsyncReadExt;
 pub use auth::{REDIRECT_PATH, TokenSource, Tokens, User};
 
 const DEFAULT_URL: &str = "https://events.californiajugger.org";
+/// Probes of Arctos's server time per clock measurement, as its own clients
+/// make.
+const CLOCK_PROBES: usize = 5;
 /// Arctos rejects upload chunks larger than 16 MiB.
 const CHUNK_BYTES: usize = 8 << 20;
 
@@ -124,14 +127,14 @@ impl Arctos {
         Ok(fields.fields.into_iter().map(|f| f.name).collect())
     }
 
-    /// The match in progress on a field, if any, and how far Arctos's clock
-    /// is ahead of this computer.
+    /// The match in progress on a field, if any, in Arctos's time (see
+    /// [`Arctos::clock_offset`]).
     pub async fn scoreboard(
         &self,
         tournament: &str,
         field: &str,
         token: &dyn TokenSource,
-    ) -> Result<Timed<Option<Scoreboard>>> {
+    ) -> Result<Option<Scoreboard>> {
         #[derive(Deserialize)]
         struct Response {
             r#match: Option<Scoreboard>,
@@ -141,11 +144,8 @@ impl Arctos {
             encode(tournament),
             encode(field)
         );
-        let timed: Timed<Response> = self.get_timed(&path, token).await?;
-        Ok(Timed {
-            value: timed.value.r#match,
-            offset: timed.offset,
-        })
+        let response: Response = self.get(&path, token).await?;
+        Ok(response.r#match)
     }
 
     /// One match's stored status and points. `status` is the lifecycle the
@@ -156,17 +156,14 @@ impl Arctos {
         tournament: &str,
         match_id: &str,
         token: &dyn TokenSource,
-    ) -> Result<Timed<MatchProgress>> {
+    ) -> Result<MatchProgress> {
         #[derive(Deserialize)]
         struct Response {
             r#match: MatchProgress,
         }
         let path = format!("/tournaments/{}/matches/{}", encode(tournament), encode(match_id));
-        let timed: Timed<Response> = self.get_timed(&path, token).await?;
-        Ok(Timed {
-            value: timed.value.r#match,
-            offset: timed.offset,
-        })
+        let response: Response = self.get(&path, token).await?;
+        Ok(response.r#match)
     }
 
     /// Rendered scoreboard overlay images for every state of a match, each
@@ -294,16 +291,7 @@ impl Arctos {
         path: &str,
         token: &dyn TokenSource,
     ) -> Result<T> {
-        Ok(self.get_timed(path, token).await?.value)
-    }
-
-    async fn get_timed<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        token: &dyn TokenSource,
-    ) -> Result<Timed<T>> {
         let token = token.access_token().await?;
-        let started = Utc::now();
         let response = self
             .http
             .get(format!("{}/api/v1{path}", self.url))
@@ -311,12 +299,36 @@ impl Arctos {
             .timeout(Duration::from_secs(5))
             .send()
             .await?;
-        let received = Utc::now();
-        let offset = clock_offset(response.headers(), started, received);
-        Ok(Timed {
-            value: self.json_response(response).await?,
-            offset,
-        })
+        self.json_response(response).await
+    }
+
+    /// How far Arctos's clock is ahead of this computer's, measured as
+    /// Arctos's own clients do: [`CLOCK_PROBES`] probes of its server time,
+    /// keeping the one with the shortest round trip, whose midpoint is
+    /// taken as when the server read its clock.
+    pub async fn clock_offset(&self) -> Result<ClockOffset> {
+        #[derive(Deserialize)]
+        struct Response {
+            /// Unix seconds.
+            server_time: f64,
+        }
+        let mut best: Option<ClockOffset> = None;
+        for _ in 0..CLOCK_PROBES {
+            let sent = Utc::now();
+            let response = self
+                .http
+                .get(format!("{}/_api/server-time", self.url))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await?;
+            let received = Utc::now();
+            let response: Response = self.json_response(response).await?;
+            let probe = ClockOffset::from_probe(sent, received, response.server_time);
+            if best.is_none_or(|best| probe.round_trip < best.round_trip) {
+                best = Some(probe);
+            }
+        }
+        best.context("no clock probes")
     }
 
     async fn send<T: serde::de::DeserializeOwned>(
@@ -359,13 +371,33 @@ pub struct Page {
     pub body: Bytes,
 }
 
-/// A value read from Arctos, with the clock offset measured on that read.
-pub struct Timed<T> {
-    pub value: T,
-    /// Arctos's clock minus this computer's, in microseconds: the response's
-    /// `Date` minus the midpoint of the request. `None` when `Date` is absent,
-    /// in which case the last offset that was measured still applies.
-    pub offset: Option<i64>,
+/// Arctos's clock minus this computer's, from one probe of its server time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockOffset {
+    pub micros: i64,
+    /// Of the probe: the offset is right to within half of it.
+    pub round_trip: Duration,
+}
+
+impl ClockOffset {
+    fn from_probe(sent: DateTime<Utc>, received: DateTime<Utc>, server_time_secs: f64) -> ClockOffset {
+        let round_trip = (received - sent).to_std().unwrap_or_default();
+        let midpoint = sent.timestamp_micros() + (received.timestamp_micros() - sent.timestamp_micros()) / 2;
+        ClockOffset {
+            micros: (server_time_secs * 1e6).round() as i64 - midpoint,
+            round_trip,
+        }
+    }
+
+    /// This computer's time at `arctos`, a moment on Arctos's clock.
+    pub fn local(&self, arctos: Timestamp) -> Timestamp {
+        Timestamp(arctos.0 - self.micros)
+    }
+
+    /// Arctos's time at `local`, a moment on this computer's clock.
+    pub fn arctos(&self, local: Timestamp) -> Timestamp {
+        Timestamp(local.0 + self.micros)
+    }
 }
 
 /// Status and points of one match, as [`Arctos::match_progress`] reads them.
@@ -445,28 +477,29 @@ pub struct Footage<'a> {
     pub anchors: &'a [Anchor],
 }
 
-/// Arctos's clock minus the local clock, from the `Date` header and the
-/// midpoint of the request.
-fn clock_offset(headers: &HeaderMap, started: DateTime<Utc>, received: DateTime<Utc>) -> Option<i64> {
-    let value = headers.get(DATE)?.to_str().ok()?;
-    let arctos = DateTime::parse_from_rfc2822(value).ok()?.to_utc();
-    let midpoint = started.timestamp_micros() + (received.timestamp_micros() - started.timestamp_micros()) / 2;
-    Some(arctos.timestamp_micros() - midpoint)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "needs Arctos"]
+    async fn measures_arctos_clock() {
+        let clock = Arctos::from_env().unwrap().clock_offset().await.unwrap();
+        println!("offset {} µs, round trip {:?}", clock.micros, clock.round_trip);
+        assert!(clock.round_trip < Duration::from_secs(5));
+        assert!(clock.micros.abs() < 60_000_000);
+    }
+
     #[test]
-    fn clock_offset_is_arctos_minus_the_local_midpoint() {
-        let started = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let received = started + chrono::Duration::seconds(2);
-        let arctos = started + chrono::Duration::seconds(6);
-        let mut headers = HeaderMap::new();
-        headers.insert(DATE, HeaderValue::from_str(&arctos.to_rfc2822()).unwrap());
-        assert_eq!(clock_offset(&headers, started, received), Some(5_000_000));
-        assert_eq!(clock_offset(&HeaderMap::new(), started, received), None);
+    fn a_probe_takes_the_server_time_at_the_midpoint_of_its_round_trip() {
+        let sent = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let received = sent + chrono::Duration::milliseconds(300);
+        let offset = ClockOffset::from_probe(sent, received, 1_700_000_005.15);
+        assert_eq!(offset.micros, 5_000_000);
+        assert_eq!(offset.round_trip, Duration::from_millis(300));
+        assert_eq!(offset.local(Timestamp(10_000_000)), Timestamp(5_000_000));
+        assert_eq!(offset.arctos(Timestamp(5_000_000)), Timestamp(10_000_000));
     }
 
     #[test]

@@ -34,7 +34,9 @@ use crate::restream::Destination;
 pub const PORT: u16 = 7800;
 /// Most bytes of a file one upload request carries: Cloudflare's proxy,
 /// which the server may sit behind, rejects request bodies over 100 MB.
-pub const CHUNK_BYTES: u64 = 64 << 20;
+/// Keep chunks small enough to finish through a slow tournament uplink
+/// before the proxy's per-request timeout.
+pub const CHUNK_BYTES: u64 = 8 << 20;
 
 pub fn job(key: &RecordingKey) -> String {
     format!("/api/jobs/{}/{}", key.match_id, key.camera)

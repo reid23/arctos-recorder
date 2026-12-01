@@ -15,7 +15,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use arctos::{Anchor, Arctos, Footage, OverlayFrame, datetime};
 use chrono::{DateTime, Utc};
-use protocol::{AUDIO_FILE, MatchManifest, Segment, Side, rig};
+use protocol::{AUDIO_FILE, MatchManifest, Segment, Side, Timestamp, rig};
 use serde::{Deserialize, Serialize};
 
 use crate::encode::{self, Encoder, VideoQuality};
@@ -45,6 +45,10 @@ pub struct Recording {
     pub title: String,
     pub stitch: StitchConfig,
     pub manifest: MatchManifest,
+    /// Arctos's clock minus the cameras', in microseconds, when the
+    /// recording arrived. The cameras' times are moved to Arctos's for it.
+    #[serde(default)]
+    pub arctos_clock_micros: i64,
 }
 
 impl Recording {
@@ -66,7 +70,7 @@ impl Recording {
             .iter()
             .map(|segment| {
                 let anchor = Anchor {
-                    world_time: datetime(segment.start),
+                    world_time: datetime(Timestamp(segment.start.0 + self.arctos_clock_micros)),
                     video_offset: offset,
                 };
                 offset += segment.duration().as_secs_f64();
@@ -285,6 +289,13 @@ fn render_on_this_thread(
             index += 1;
             if frame_count > 0 && index % PROGRESS_INTERVAL == 0 {
                 progress(index as f32 / frame_count as f32);
+                if index % (PROGRESS_INTERVAL * 30) == 0 {
+                    tracing::info!(
+                        frames = index,
+                        total = frame_count,
+                        "rendering a recording"
+                    );
+                }
             }
         }
         decoder.finish()?;

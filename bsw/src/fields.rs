@@ -15,20 +15,29 @@ use futures_util::future::join_all;
 use protocol::{Directive, Span, Timestamp};
 use tokio::time::MissedTickBehavior;
 
-use arctos::{MatchProgress, ScoreboardPoint, timestamp};
+use arctos::{ClockOffset, MatchProgress, ScoreboardPoint, timestamp};
 
 use crate::hub::{FieldStatus, Hub};
 
-const POLL: Duration = Duration::from_secs(1);
+/// How often each field's scoreboard is read. Half a second keeps a point's
+/// start from waiting long for the next read; requests to a distant Arctos
+/// take about a third of that.
+const POLL: Duration = Duration::from_millis(500);
 const FIELD_LIST_POLL: Duration = Duration::from_secs(30);
+/// How often Arctos's clock is measured, and how soon after a failed
+/// measurement it is tried again.
+const CLOCK_SYNC: Duration = Duration::from_secs(30);
+const CLOCK_RETRY: Duration = Duration::from_secs(5);
+/// A change in Arctos's clock offset smaller than this isn't logged.
+const CLOCK_LOGGED_CHANGE_MICROS: i64 = 20_000;
 
 pub async fn run(hub: Arc<Hub>) {
     tokio::spawn(poll_field_list(hub.clone()));
+    tokio::spawn(sync_arctos_clock(hub.clone()));
 
     let mut ticker = tokio::time::interval(POLL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut memories = BTreeMap::<String, Memory>::new();
-    let mut offset_micros = 0_i64;
     loop {
         ticker.tick().await;
         let settings = hub.settings.borrow().clone();
@@ -46,28 +55,26 @@ pub async fn run(hub: Arc<Hub>) {
                 .get(field)
                 .and_then(|memory| memory.open.as_ref().map(|open| open.id.clone()));
             let operator_finished = open_id.as_ref().is_some_and(|id| finish.contains(id));
+            let clock = *hub.arctos_clock.borrow();
             let report = match scoreboard {
                 Err(error) => Report::Unreachable {
                     error: format!("{error:#}"),
                 },
-                Ok(timed) => {
-                    if let Some(offset) = timed.offset {
-                        offset_micros = offset;
-                    }
-                    match timed.value {
+                Ok(scoreboard) => {
+                    match scoreboard {
                         Some(board) => {
                             let title = board.title();
                             hub.remember_match_title(&board.id, title.clone());
                             Report::Live(Seen {
                                 id: board.id,
-                                play: spans(&board.points, offset_micros),
+                                play: spans(&board.points, clock),
                                 title,
                             })
                         }
                         None => {
                             let progress = match &open_id {
                                 Some(match_id) if !operator_finished => {
-                                    Some(progress_of(&hub, &settings.arctos.tournament, match_id, &mut offset_micros).await)
+                                    Some(progress_of(&hub, &settings.arctos.tournament, match_id, clock).await)
                                 }
                                 _ => None,
                             };
@@ -92,11 +99,47 @@ pub async fn run(hub: Arc<Hub>) {
             }
             statuses.insert(field.clone(), status);
         }
+        log_changes(&hub.fields.borrow(), &statuses);
         hub.fields.send_if_modified(|current| {
             let changed = *current != statuses;
             *current = statuses;
             changed
         });
+    }
+}
+
+/// Logs points starting and ending, and Arctos becoming unreachable or
+/// reachable again, on each field.
+fn log_changes(before: &BTreeMap<String, FieldStatus>, after: &BTreeMap<String, FieldStatus>) {
+    for (field, now) in after {
+        let earlier = before.get(field);
+        match (earlier.and_then(|status| status.error.as_ref()), &now.error) {
+            (None, Some(error)) => tracing::warn!("{field}: can't reach Arctos: {error}"),
+            (Some(_), None) => tracing::info!("{field}: reaching Arctos again"),
+            _ => {}
+        }
+        let (Directive::Record { match_id, play } | Directive::Finalize { match_id, play }) = &now.directive else {
+            continue;
+        };
+        let earlier_play = match earlier.map(|status| &status.directive) {
+            Some(Directive::Record { match_id: earlier_id, play } | Directive::Finalize { match_id: earlier_id, play })
+                if earlier_id == match_id =>
+            {
+                play.as_slice()
+            }
+            _ => &[],
+        };
+        for (index, span) in play.iter().enumerate() {
+            let number = index + 1;
+            match earlier_play.get(index) {
+                None if span.end.is_none() => tracing::info!("{field}: point {number} of {match_id} started"),
+                None => tracing::info!("{field}: point {number} of {match_id} reported, already over"),
+                Some(earlier_span) if earlier_span.end.is_none() && span.end.is_some() => {
+                    tracing::info!("{field}: point {number} of {match_id} ended")
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -231,18 +274,15 @@ fn view(memory: &Memory, error: Option<String>) -> FieldStatus {
     }
 }
 
-async fn progress_of(hub: &Hub, tournament: &str, match_id: &str, offset_micros: &mut i64) -> Progress {
+async fn progress_of(hub: &Hub, tournament: &str, match_id: &str, clock: ClockOffset) -> Progress {
     match hub
         .arctos
         .match_progress(tournament, match_id, hub.account.as_ref())
         .await
     {
-        Ok(timed) => {
-            if let Some(offset) = timed.offset {
-                *offset_micros = offset;
-            }
-            if ended(&timed.value) {
-                Progress::Ended(spans(&timed.value.points, *offset_micros))
+        Ok(progress) => {
+            if ended(&progress) {
+                Progress::Ended(spans(&progress.points, clock))
             } else {
                 Progress::StillGoing
             }
@@ -260,18 +300,43 @@ fn ended(progress: &MatchProgress) -> bool {
     progress.schedule_type != "STATBREAK" && matches!(progress.status.as_str(), "COMPLETED" | "SKIPPED")
 }
 
-fn spans(points: &[ScoreboardPoint], offset_micros: i64) -> Vec<Span> {
+/// The points, moved from Arctos's clock to the base station's.
+fn spans(points: &[ScoreboardPoint], clock: ClockOffset) -> Vec<Span> {
     points
         .iter()
-        .map(|point| shift(point.span(), offset_micros))
+        .map(|point| {
+            let span = point.span();
+            Span {
+                start: clock.local(span.start),
+                end: span.end.map(|end| clock.local(end)),
+            }
+        })
         .collect()
 }
 
-/// `offset_micros` is Arctos's clock minus the base station's.
-fn shift(span: Span, offset_micros: i64) -> Span {
-    Span {
-        start: Timestamp(span.start.0 - offset_micros),
-        end: span.end.map(|end| Timestamp(end.0 - offset_micros)),
+/// Keeps [`Hub::arctos_clock`] measured, as Arctos's clients keep theirs:
+/// referees' phones stamp points with Arctos's time.
+async fn sync_arctos_clock(hub: Arc<Hub>) {
+    let mut logged: Option<ClockOffset> = None;
+    loop {
+        match hub.arctos.clock_offset().await {
+            Ok(clock) => {
+                if logged.is_none_or(|logged| (logged.micros - clock.micros).abs() >= CLOCK_LOGGED_CHANGE_MICROS) {
+                    tracing::info!(
+                        "Arctos's clock is {:.3} s ahead of this computer's, to within {:.0} ms",
+                        clock.micros as f64 / 1e6,
+                        clock.round_trip.as_secs_f64() * 500.0
+                    );
+                    logged = Some(clock);
+                }
+                hub.arctos_clock.send_replace(clock);
+                tokio::time::sleep(CLOCK_SYNC).await;
+            }
+            Err(error) => {
+                tracing::warn!("measuring Arctos's clock: {error:#}");
+                tokio::time::sleep(CLOCK_RETRY).await;
+            }
+        }
     }
 }
 
@@ -333,10 +398,7 @@ mod tests {
     }
 
     fn record_id(status: &FieldStatus) -> Option<&str> {
-        match &status.directive {
-            Directive::Record { match_id, .. } | Directive::Finalize { match_id, .. } => Some(match_id),
-            Directive::Idle => None,
-        }
+        status.directive.match_id()
     }
 
     #[test]
@@ -474,8 +536,12 @@ mod tests {
             stamp: DateTime::from_timestamp(100, 0).unwrap(),
             end_stamp: Some(DateTime::from_timestamp(110, 0).unwrap()),
         };
-        let shifted = shift(point.span(), 2_000_000);
-        assert_eq!(shifted.start, Timestamp(98_000_000));
-        assert_eq!(shifted.end, Some(Timestamp(108_000_000)));
+        let clock = ClockOffset {
+            micros: 2_000_000,
+            round_trip: Duration::from_millis(300),
+        };
+        let shifted = spans(&[point], clock);
+        assert_eq!(shifted[0].start, Timestamp(98_000_000));
+        assert_eq!(shifted[0].end, Some(Timestamp(108_000_000)));
     }
 }

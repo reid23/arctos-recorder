@@ -44,7 +44,7 @@ pub async fn run(hub: Arc<Hub>, camera: String, link: Arc<CameraLink>) {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
-            _ = changed => {}
+            _ = changed => tracing::info!("restreaming {camera} again with the new settings"),
         }
     }
 }

@@ -1,17 +1,22 @@
 //! Turns the stream of frames into per-match recordings of just the play.
 //!
-//! A frame is discarded only once a confirmation from the base station is
-//! newer than it, no open point covers it, and it lies outside every finished
-//! point widened by the margins. Until then it is kept: in memory for the
-//! buffer interval, and on disk after that, so a long point or a lost link
-//! does not fill the camera's memory or drop the footage. A new match
-//! finalizes the one being recorded. Footage the old points cover stays with
-//! that match, and the rest stays for the new one.
+//! Frames wait in memory for the buffer interval, or less when the Pi's
+//! memory is short, and are then kept or discarded by the base station's
+//! latest confirmation. A frame that no confirmation reaches yet is written
+//! anyway and cut back out if a later one puts it outside every point, so a
+//! long point or a lost link neither fills the camera's memory nor drops
+//! footage.
+//!
+//! Each camera's frames of a match go into one file that is only appended
+//! to; a segment is a stretch of it. A new match finalizes the one being
+//! recorded: footage the old points cover stays with that match, and the
+//! rest goes to the new one, which carries on in the same files.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
-use std::iter;
+use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,15 +29,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
 use crate::pairing::{Pairer, StereoFrame};
+use crate::stats;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 /// Segments finished so far, written so they can upload before the match ends.
 pub const CLOSED_FILE: &str = "closed.json";
-/// Frames kept past the memory buffer, outside any match directory so a
-/// finished match can be deleted while a later one still needs them.
-const HOLD_DIR: &str = ".hold";
-/// Prevents a base-station setting from exhausting a 1 GB camera.
-const MAX_MEMORY_BUFFER: Duration = Duration::from_secs(6);
+/// Memory left to the rest of the Pi while frames wait in memory: a full
+/// queue of frames for the recorder, the kernel's writeback, and everything
+/// else running.
+const MEMORY_RESERVE: u64 = 192 << 20;
+/// How often the memory frames may take is measured, and the open match reported.
+const MEMORY_INTERVAL: Duration = Duration::from_millis(250);
 const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub enum Input {
@@ -66,8 +73,18 @@ pub struct Recorder {
     pub uploads: Arc<Notify>,
     /// The footage to keep around each point.
     pub margins: watch::Receiver<Margins>,
-    /// How long undecided frames stay in memory before spilling to disk.
+    /// How long frames wait in memory before they are kept or discarded, as
+    /// far as the memory allows.
     pub buffer: watch::Receiver<Duration>,
+    /// The match being recorded, if any.
+    pub open_match: watch::Sender<Option<OpenMatch>>,
+}
+
+#[derive(Clone)]
+pub struct OpenMatch {
+    pub match_id: String,
+    /// How far back the frames waiting in memory reach.
+    pub window: Duration,
 }
 
 impl Recorder {
@@ -83,10 +100,42 @@ impl Recorder {
     }
 }
 
+/// A match's recording on the camera: in [`CLOSED_FILE`] while it goes on,
+/// and in [`MANIFEST_FILE`] once it is finished.
+#[derive(Serialize, Deserialize)]
+pub struct StoredMatch {
+    pub audio: bool,
+    pub segments: Vec<StoredSegment>,
+}
+
+impl StoredMatch {
+    pub fn manifest(&self, match_id: String) -> MatchManifest {
+        MatchManifest {
+            match_id,
+            audio: self.audio,
+            segments: self.segments.iter().map(|stored| stored.segment).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredSegment {
+    pub segment: Segment,
+    /// Its frames in the match directory's [`Side::file_name`] files,
+    /// indexed by [`Side::index`]. Its audio, if any, is the [`AUDIO_FILE`]
+    /// in its own directory.
+    pub video: [Range<u64>; 2],
+}
+
 struct State {
     config: Recorder,
     pairer: Pairer,
-    frames: VecDeque<Held>,
+    /// Frames waiting in memory to be kept or discarded, oldest first.
+    frames: VecDeque<StereoFrame>,
+    /// Bytes of JPEG in `frames`.
+    memory_bytes: u64,
+    /// Most bytes of JPEG `frames` may hold, from the memory the Pi can spare.
+    memory_budget: u64,
     audio: VecDeque<AudioChunk>,
     session: Option<Session>,
     /// Newest confirmation applied to the open match. Frames at or after it
@@ -95,20 +144,6 @@ struct State {
     /// Matches already finished. A later record of one of them is ignored.
     finished: BTreeSet<String>,
     max_write_micros: u128,
-}
-
-enum Held {
-    Memory(StereoFrame),
-    Disk(Timestamp),
-}
-
-impl Held {
-    fn timestamp(&self) -> Timestamp {
-        match self {
-            Held::Memory(frame) => frame.timestamp,
-            Held::Disk(timestamp) => *timestamp,
-        }
-    }
 }
 
 /// What to do with a frame whose time is `t`.
@@ -137,15 +172,18 @@ fn fate(timestamp: Timestamp, play: &[Span], margins: Margins, confirmed_at: Tim
     }
 }
 
+fn jpeg_bytes(frame: &StereoFrame) -> u64 {
+    frame.jpegs.iter().map(|jpeg| jpeg.len() as u64).sum()
+}
+
 impl State {
     fn new(config: Recorder) -> Self {
-        // An open recording doesn't survive a restart, so neither do the
-        // frames it was holding.
-        let _ = fs::remove_dir_all(config.root.join(HOLD_DIR));
         State {
             config,
             pairer: Pairer::default(),
             frames: VecDeque::new(),
+            memory_bytes: 0,
+            memory_budget: u64::MAX,
             audio: VecDeque::new(),
             session: None,
             confirmed_at: Timestamp(0),
@@ -156,12 +194,17 @@ impl State {
 
     fn run(mut self, inputs: Receiver<Input>) -> Result<()> {
         let mut last_report = Instant::now();
+        let mut last_measure: Option<Instant> = None;
         while let Ok(input) = inputs.recv() {
+            if last_measure.is_none_or(|at| at.elapsed() >= MEMORY_INTERVAL) {
+                self.measure_memory();
+                last_measure = Some(Instant::now());
+            }
             match input {
                 Input::Guide { directive, confirmed_at } => self.on_guide(directive, confirmed_at)?,
                 Input::Frame(frame) if self.session.is_some() => {
                     for stereo in self.pairer.push(frame) {
-                        self.frames.push_back(Held::Memory(stereo));
+                        self.hold(stereo);
                     }
                     self.release()?;
                 }
@@ -170,32 +213,13 @@ impl State {
                 Input::Frame(_) | Input::Audio(_) => {}
             }
             if last_report.elapsed() >= REPORT_INTERVAL {
-                let memory_bytes: usize = self
-                    .frames
-                    .iter()
-                    .filter_map(|held| match held {
-                        Held::Memory(frame) => Some(frame.jpegs.iter().map(|jpeg| jpeg.len()).sum::<usize>()),
-                        Held::Disk(_) => None,
-                    })
-                    .sum();
-                let disk_frames = self
-                    .frames
-                    .iter()
-                    .filter(|held| matches!(held, Held::Disk(_)))
-                    .count();
-                let held_span_millis = self
-                    .frames
-                    .front()
-                    .zip(self.frames.back())
-                    .map_or(0, |(oldest, newest)| {
-                        newest.timestamp().micros_since(oldest.timestamp()).max(0) / 1_000
-                    });
                 tracing::info!(
                     queued_inputs = inputs.len(),
                     input_capacity = inputs.capacity().unwrap_or(0),
-                    held_memory_bytes = memory_bytes,
-                    disk_frames,
-                    held_span_millis,
+                    held_memory_bytes = self.memory_bytes,
+                    memory_budget_bytes = self.memory_budget,
+                    held_span_millis = self.held_span().as_millis(),
+                    undecided_frames = self.session.as_ref().map_or(0, |session| session.undecided.len()),
                     max_write_micros = self.max_write_micros,
                     "recorder pressure"
                 );
@@ -204,6 +228,30 @@ impl State {
             }
         }
         bail!("input channel closed")
+    }
+
+    /// Lets the frames in memory take what the Pi can spare beyond
+    /// [`MEMORY_RESERVE`], and reports how far back they reach.
+    fn measure_memory(&mut self) {
+        if let Some(available) = stats::available_memory() {
+            self.memory_budget = (self.memory_bytes + available).saturating_sub(MEMORY_RESERVE);
+        }
+        let open_match = self.session.as_ref().map(|session| OpenMatch {
+            match_id: session.match_id.clone(),
+            window: self.held_span(),
+        });
+        self.config.open_match.send_replace(open_match);
+    }
+
+    fn held_span(&self) -> Duration {
+        self.frames.front().zip(self.frames.back()).map_or(Duration::ZERO, |(oldest, newest)| {
+            Duration::from_micros(newest.timestamp.micros_since(oldest.timestamp).max(0) as u64)
+        })
+    }
+
+    fn hold(&mut self, frame: StereoFrame) {
+        self.memory_bytes += jpeg_bytes(&frame);
+        self.frames.push_back(frame);
     }
 
     fn on_guide(&mut self, directive: Directive, confirmed_at: Timestamp) -> Result<()> {
@@ -219,6 +267,14 @@ impl State {
                 if self.session.as_ref().is_none_or(|session| session.match_id != match_id) {
                     return Ok(());
                 }
+                self.confirm(confirmed_at);
+                self.finalize(play)
+            }
+            Directive::Stop { match_id } => {
+                let Some(session) = self.session.as_ref().filter(|session| session.match_id == match_id) else {
+                    return Ok(());
+                };
+                let play = session.play.clone();
                 self.confirm(confirmed_at);
                 self.finalize(play)
             }
@@ -248,14 +304,39 @@ impl State {
         self.release()
     }
 
-    /// Ends the open match at the current confirmation and starts `match_id`.
-    /// Frames the old points do not cover stay in the buffer.
+    /// Ends the open match at the current confirmation and starts `match_id`
+    /// with the frames the old points do not reach. Those already written
+    /// stay where they are: the new match carries on in the same files.
     fn hand_off(&mut self, match_id: String, play: Vec<Span>) -> Result<()> {
         self.close_open_spans();
         self.flush_pairer();
-        self.commit_covered()?;
-        self.finish_session()?;
+        let margins = *self.config.margins.borrow();
+        let covered_until = self
+            .session
+            .as_ref()
+            .expect("a match is open")
+            .play
+            .iter()
+            .map(|span| span.end.expect("closed") + margins.after)
+            .max()
+            .map_or(Timestamp(i64::MIN), |end| Timestamp(end.0 + 1));
+        self.decide_through(covered_until)?;
+        let mut old = self.session.take().expect("a match is open");
+        let undecided = std::mem::take(&mut old.undecided);
+        let last = old.track.last.take();
+        let dir = self.config.root.join(&match_id);
+        fs::create_dir_all(&dir)?;
+        if !undecided.is_empty() {
+            old.track.flush()?;
+            for side in Side::BOTH {
+                fs::hard_link(old.dir.join(side.file_name()), dir.join(side.file_name()))?;
+            }
+        }
+        self.finish(old)?;
         self.start(match_id, play)?;
+        let session = self.session.as_mut().expect("just started");
+        session.undecided = undecided;
+        session.track.last = last;
         self.release()
     }
 
@@ -263,8 +344,10 @@ impl State {
         self.session.as_mut().expect("an open match").play = play;
         self.close_open_spans();
         self.config.recording.store(false, Ordering::Relaxed);
-        self.decide_all()?;
-        self.finish_session()?;
+        self.flush_pairer();
+        self.decide_through(Timestamp(i64::MAX))?;
+        let session = self.session.take().expect("an open match");
+        self.finish(session)?;
         self.pairer = Pairer::default();
         self.audio.clear();
         Ok(())
@@ -274,13 +357,23 @@ impl State {
         tracing::info!("recording match {match_id}");
         let dir = self.config.root.join(&match_id);
         fs::create_dir_all(&dir)?;
+        let stored = match fs::read(dir.join(CLOSED_FILE)) {
+            Ok(bytes) => serde_json::from_slice::<StoredMatch>(&bytes)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => StoredMatch {
+                audio: false,
+                segments: Vec::new(),
+            },
+            Err(error) => return Err(error.into()),
+        };
         self.session = Some(Session {
             match_id,
             play,
+            audio: stored.audio || self.config.audio.load(Ordering::Relaxed),
+            segments: stored.segments,
+            track: Track::open(&dir)?,
             dir,
-            audio: self.config.audio.load(Ordering::Relaxed),
-            segments: Vec::new(),
             open: None,
+            undecided: VecDeque::new(),
         });
         self.config.recording.store(true, Ordering::Relaxed);
         Ok(())
@@ -302,214 +395,92 @@ impl State {
 
     fn flush_pairer(&mut self) {
         for frame in self.pairer.flush() {
-            self.frames.push_back(Held::Memory(frame));
+            self.hold(frame);
         }
     }
 
-    /// Keeps frames the open match covers and leaves the rest, in order.
-    fn commit_covered(&mut self) -> Result<()> {
+    /// Keeps or discards every frame, written or in memory, that a
+    /// confirmation at `confirmed_at` decides.
+    fn decide_through(&mut self, confirmed_at: Timestamp) -> Result<()> {
         let margins = *self.config.margins.borrow();
-        let play = self.session.as_ref().expect("session").play.clone();
-        let mut rest = VecDeque::new();
-        let mut skipping = false;
-        while let Some(held) = self.frames.pop_front() {
-            if play.iter().any(|span| span.covers(held.timestamp(), margins)) {
-                if skipping {
-                    self.close_segment()?;
-                    skipping = false;
-                }
-                let frame = self.realize(held)?;
-                self.write_frame(frame)?;
-            } else {
-                skipping = true;
-                rest.push_back(held);
-            }
-        }
-        self.frames = rest;
-        Ok(())
-    }
-
-    /// Keeps or drops every held frame. Open points have already been closed.
-    fn decide_all(&mut self) -> Result<()> {
-        self.flush_pairer();
-        let margins = *self.config.margins.borrow();
-        let play = self.session.as_ref().expect("session").play.clone();
-        let mut skipping = false;
-        while let Some(held) = self.frames.pop_front() {
-            if play.iter().any(|span| span.covers(held.timestamp(), margins)) {
-                if skipping {
-                    self.close_segment()?;
-                    skipping = false;
-                }
-                let frame = self.realize(held)?;
-                self.write_frame(frame)?;
-            } else {
-                skipping = true;
-                self.discard(held)?;
-                self.close_segment()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn release(&mut self) -> Result<()> {
-        if self.session.is_none() {
-            return Ok(());
-        }
-        let margins = *self.config.margins.borrow();
-        let play = self.session.as_ref().expect("session").play.clone();
-        let confirmed_at = self.confirmed_at;
-        let buffer = (*self.config.buffer.borrow()).min(MAX_MEMORY_BUFFER);
-        let Some(decide_before) = self.frames.back().map(Held::timestamp).map(|newest| newest - buffer) else {
-            return Ok(());
-        };
-        loop {
-            let Some(timestamp) = self.frames.front().map(Held::timestamp) else {
-                break;
-            };
-            if timestamp > decide_before {
-                break;
-            }
-            match fate(timestamp, &play, margins, confirmed_at) {
-                Fate::Wait => break,
-                Fate::Drop => {
-                    let held = self.frames.pop_front().expect("front");
-                    self.discard(held)?;
-                    self.close_segment()?;
-                }
-                Fate::Keep => {
-                    let held = self.frames.pop_front().expect("front");
-                    let frame = self.realize(held)?;
-                    self.write_frame(frame)?;
-                }
-            }
-        }
-        self.spill()
-    }
-
-    fn spill(&mut self) -> Result<()> {
-        let limit = (*self.config.buffer.borrow()).min(MAX_MEMORY_BUFFER).as_micros() as i64;
-        loop {
-            let newest = self.frames.iter().rev().find_map(|held| match held {
-                Held::Memory(frame) => Some(frame.timestamp),
-                Held::Disk(_) => None,
-            });
-            let Some(newest) = newest else {
-                break;
-            };
-            let Some(index) = self.frames.iter().position(|held| matches!(held, Held::Memory(_))) else {
-                break;
-            };
-            if newest.micros_since(self.frames[index].timestamp()) <= limit {
-                break;
-            }
-            let held = self.frames.remove(index).expect("the frame is in the buffer");
-            let Held::Memory(frame) = held else {
-                self.frames.insert(index, held);
-                break;
-            };
-            let started = Instant::now();
-            if let Err(error) = self.spill_frame(&frame) {
-                self.frames.insert(index, Held::Memory(frame));
-                return Err(error);
-            }
-            self.max_write_micros = self.max_write_micros.max(started.elapsed().as_micros());
-            self.frames.insert(index, Held::Disk(frame.timestamp));
-        }
-        Ok(())
-    }
-
-    fn write_frame(&mut self, frame: StereoFrame) -> Result<()> {
-        let started = Instant::now();
-        let margins = *self.config.margins.borrow();
-        let session = self.session.as_mut().expect("a frame is written during a session");
+        let session = self.session.as_mut().expect("a match is open");
         let before = session.segments.len();
-        session.write(frame, margins, &mut self.audio)?;
+        session.decide(margins, confirmed_at, &mut self.audio)?;
+        while let Some(frame) = self.frames.front() {
+            let fate = fate(frame.timestamp, &session.play, margins, confirmed_at);
+            if fate == Fate::Wait {
+                break;
+            }
+            let frame = self.frames.pop_front().expect("not empty");
+            self.memory_bytes -= jpeg_bytes(&frame);
+            match fate {
+                Fate::Keep => session.keep(frame, &mut self.audio)?,
+                Fate::Drop => session.close()?,
+                Fate::Wait => unreachable!("checked"),
+            }
+        }
         if session.segments.len() != before {
             self.config.uploads.notify_one();
         }
-        self.max_write_micros = self.max_write_micros.max(started.elapsed().as_micros());
         Ok(())
     }
 
-    fn close_segment(&mut self) -> Result<()> {
+    /// Decides what the latest confirmation reaches, then takes frames out of
+    /// memory once they are older than the buffer or don't fit in it.
+    fn release(&mut self) -> Result<()> {
         let Some(session) = &mut self.session else {
             return Ok(());
         };
+        let margins = *self.config.margins.borrow();
+        let buffer = *self.config.buffer.borrow();
+        let confirmed_at = self.confirmed_at;
         let before = session.segments.len();
-        session.close()?;
+        session.decide(margins, confirmed_at, &mut self.audio)?;
+        while let Some(oldest) = self.frames.front() {
+            let newest = self.frames.back().expect("not empty").timestamp;
+            let in_window = (newest.micros_since(oldest.timestamp) as i128) < buffer.as_micros() as i128;
+            if in_window && self.memory_bytes <= self.memory_budget {
+                break;
+            }
+            let frame = self.frames.pop_front().expect("not empty");
+            self.memory_bytes -= jpeg_bytes(&frame);
+            let started = Instant::now();
+            match fate(frame.timestamp, &session.play, margins, confirmed_at) {
+                Fate::Keep => session.keep(frame, &mut self.audio)?,
+                Fate::Drop => session.close()?,
+                Fate::Wait => session.write_undecided(frame)?,
+            }
+            self.max_write_micros = self.max_write_micros.max(started.elapsed().as_micros());
+        }
         if session.segments.len() != before {
             self.config.uploads.notify_one();
         }
         Ok(())
     }
 
-    fn finish_session(&mut self) -> Result<()> {
-        let Some(mut session) = self.session.take() else {
-            return Ok(());
-        };
+    fn finish(&mut self, mut session: Session) -> Result<()> {
         session.close()?;
+        session.track.flush()?;
         self.finished.insert(session.match_id.clone());
+        self.config.open_match.send_replace(None);
         if session.segments.is_empty() {
             tracing::info!("match {} had no recorded footage; discarding", session.match_id);
             fs::remove_dir_all(&session.dir)?;
             return Ok(());
         }
-        let manifest = MatchManifest {
-            match_id: session.match_id,
+        tracing::info!(
+            "finished match {} with {} segments",
+            session.match_id,
+            session.segments.len()
+        );
+        let stored = StoredMatch {
             audio: session.audio,
             segments: session.segments,
         };
-        tracing::info!(
-            "finished match {} with {} segments",
-            manifest.match_id,
-            manifest.segments.len()
-        );
         let temp = session.dir.join(format!("{MANIFEST_FILE}.tmp"));
-        fs::write(&temp, serde_json::to_vec(&manifest)?)?;
+        fs::write(&temp, serde_json::to_vec(&stored)?)?;
         fs::rename(&temp, session.dir.join(MANIFEST_FILE))?;
         self.config.uploads.notify_one();
-        Ok(())
-    }
-
-    fn hold_paths(&self, timestamp: Timestamp) -> [PathBuf; 2] {
-        let dir = self.config.root.join(HOLD_DIR);
-        [
-            dir.join(format!("{}.left", timestamp.0)),
-            dir.join(format!("{}.right", timestamp.0)),
-        ]
-    }
-
-    fn spill_frame(&self, frame: &StereoFrame) -> Result<()> {
-        fs::create_dir_all(self.config.root.join(HOLD_DIR))?;
-        for (path, jpeg) in self.hold_paths(frame.timestamp).into_iter().zip(&frame.jpegs) {
-            fs::write(path, jpeg)?;
-        }
-        Ok(())
-    }
-
-    fn realize(&self, held: Held) -> Result<StereoFrame> {
-        match held {
-            Held::Memory(frame) => Ok(frame),
-            Held::Disk(timestamp) => {
-                let paths = self.hold_paths(timestamp);
-                let jpegs = [fs::read(&paths[0])?.into(), fs::read(&paths[1])?.into()];
-                self.discard(Held::Disk(timestamp))?;
-                Ok(StereoFrame { timestamp, jpegs })
-            }
-        }
-    }
-
-    fn discard(&self, held: Held) -> Result<()> {
-        if let Held::Disk(timestamp) = held {
-            for path in self.hold_paths(timestamp) {
-                if let Err(error) = fs::remove_file(&path)
-                    && error.kind() != ErrorKind::NotFound
-                {
-                    return Err(error.into());
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -520,23 +491,92 @@ struct Session {
     play: Vec<Span>,
     dir: PathBuf,
     audio: bool,
-    segments: Vec<Segment>,
+    segments: Vec<StoredSegment>,
+    track: Track,
     open: Option<OpenSegment>,
+    /// Frames written before a confirmation reached them, oldest first. All
+    /// come after the open segment's.
+    undecided: VecDeque<Undecided>,
+}
+
+struct OpenSegment {
+    segment: Segment,
+    video: [Range<u64>; 2],
+    audio: Option<BufWriter<File>>,
+}
+
+struct Undecided {
+    timestamp: Timestamp,
+    written: Written,
 }
 
 impl Session {
-    fn write(&mut self, frame: StereoFrame, margins: Margins, audio: &mut VecDeque<AudioChunk>) -> Result<()> {
+    fn keep(&mut self, frame: StereoFrame, audio: &mut VecDeque<AudioChunk>) -> Result<()> {
         let timestamp = frame.timestamp;
-        let keep = self.play.iter().any(|span| span.covers(timestamp, margins));
-        if keep {
-            match &mut self.open {
-                Some(open) => open.append(frame)?,
-                None => self.open = Some(OpenSegment::create(&self.dir, frame, self.audio)?),
-            }
-        } else {
-            self.close()?;
-        }
+        let written = self.track.append(frame, self.open.is_some())?;
+        self.extend(timestamp, &written)?;
         self.write_audio_before(timestamp + Duration::from_micros(rig::frame_micros() as u64), audio)
+    }
+
+    fn write_undecided(&mut self, frame: StereoFrame) -> Result<()> {
+        let timestamp = frame.timestamp;
+        let continues = self.open.is_some() || !self.undecided.is_empty();
+        let written = self.track.append(frame, continues)?;
+        self.undecided.push_back(Undecided { timestamp, written });
+        Ok(())
+    }
+
+    /// Keeps the undecided frames a confirmation at `confirmed_at` covers
+    /// where they were written, and cuts out the ones it doesn't.
+    fn decide(&mut self, margins: Margins, confirmed_at: Timestamp, audio: &mut VecDeque<AudioChunk>) -> Result<()> {
+        let mut cut = Cut::default();
+        while let Some(undecided) = self.undecided.front() {
+            match fate(undecided.timestamp, &self.play, margins, confirmed_at) {
+                Fate::Wait => break,
+                Fate::Keep => {
+                    let Undecided { timestamp, written } = self.undecided.pop_front().expect("not empty");
+                    if self.open.is_none() {
+                        cut.add(&mut self.track, written.start, written.frame)?;
+                    }
+                    self.extend(timestamp, &written)?;
+                    self.write_audio_before(timestamp + Duration::from_micros(rig::frame_micros() as u64), audio)?;
+                }
+                Fate::Drop => {
+                    let Undecided { written, .. } = self.undecided.pop_front().expect("not empty");
+                    self.close()?;
+                    cut.add(&mut self.track, written.start, written.end)?;
+                }
+            }
+        }
+        cut.apply(&mut self.track)
+    }
+
+    /// Adds a frame `written` to the open segment, or starts one with it.
+    fn extend(&mut self, timestamp: Timestamp, written: &Written) -> Result<()> {
+        match &mut self.open {
+            Some(open) => {
+                open.segment.frames += written.repeats + 1;
+                for side in Side::BOTH {
+                    open.video[side.index()].end = written.end[side.index()];
+                }
+            }
+            None => {
+                let segment = Segment { start: timestamp, frames: 1 };
+                let audio = if self.audio {
+                    let dir = self.dir.join(segment.dir_name());
+                    fs::create_dir_all(&dir)?;
+                    Some(BufWriter::new(File::create(dir.join(AUDIO_FILE))?))
+                } else {
+                    None
+                };
+                self.open = Some(OpenSegment {
+                    segment,
+                    video: Side::BOTH.map(|side| written.frame[side.index()]..written.end[side.index()]),
+                    audio,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Consumes buffered audio up to `t`, writing whatever falls inside the
@@ -567,29 +607,31 @@ impl Session {
 
     fn close(&mut self) -> Result<()> {
         if let Some(open) = self.open.take() {
-            self.segments.push(open.finish()?);
+            if let Some(audio) = open.audio {
+                audio.into_inner()?;
+            }
+            // What closed.json lists has to be in the files, for uploads after
+            // a crash.
+            self.track.flush()?;
+            self.segments.push(StoredSegment {
+                segment: open.segment,
+                video: open.video,
+            });
             self.write_closed()?;
         }
         Ok(())
     }
 
     fn write_closed(&self) -> Result<()> {
-        let closed = ClosedSegments {
+        let stored = StoredMatch {
             audio: self.audio,
             segments: self.segments.clone(),
         };
         let temp = self.dir.join(format!("{CLOSED_FILE}.tmp"));
-        fs::write(&temp, serde_json::to_vec(&closed)?)?;
+        fs::write(&temp, serde_json::to_vec(&stored)?)?;
         fs::rename(temp, self.dir.join(CLOSED_FILE))?;
         Ok(())
     }
-}
-
-/// Segments of a match that are finished and can upload while it goes on.
-#[derive(Serialize, Deserialize)]
-pub struct ClosedSegments {
-    pub audio: bool,
-    pub segments: Vec<Segment>,
 }
 
 fn samples_between(from: Timestamp, to: Timestamp) -> usize {
@@ -601,61 +643,148 @@ fn samples_duration(samples: usize) -> Duration {
     Duration::from_micros(samples as u64 * 1_000_000 / rig::AUDIO_SAMPLE_RATE as u64)
 }
 
-struct OpenSegment {
-    segment: Segment,
-    last: StereoFrame,
+/// Each camera's footage of a match, in files frames are only appended to.
+/// A stretch that turns out to be outside every point is cut back out.
+struct Track {
     /// Indexed by [`Side::index`].
-    video: [BufWriter<File>; 2],
-    audio: Option<BufWriter<File>>,
+    files: [BufWriter<File>; 2],
+    lengths: [u64; 2],
+    /// The frame appended last, which fills in frames missing before the next.
+    last: Option<StereoFrame>,
 }
 
-impl OpenSegment {
-    fn create(match_dir: &Path, first: StereoFrame, audio: bool) -> Result<Self> {
-        let segment = Segment {
-            start: first.timestamp,
-            frames: 0,
+/// Where an appended frame went in each file: from `start`, repeats of the
+/// frame before it for frames the camera missed, then from `frame` its own
+/// JPEG, up to `end`.
+struct Written {
+    start: [u64; 2],
+    frame: [u64; 2],
+    end: [u64; 2],
+    repeats: u32,
+}
+
+impl Track {
+    fn open(dir: &Path) -> Result<Track> {
+        let open = |side: Side| -> Result<File> {
+            Ok(OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(side.file_name()))?)
         };
-        let dir = match_dir.join(segment.dir_name());
-        fs::create_dir(&dir)?;
-        let create = |name: &str| -> Result<BufWriter<File>> {
-            Ok(BufWriter::with_capacity(1 << 20, File::create(dir.join(name))?))
-        };
-        let mut open = OpenSegment {
-            segment,
-            last: StereoFrame {
-                timestamp: first.timestamp,
-                jpegs: [Arc::<[u8]>::from([]), Arc::<[u8]>::from([])],
-            },
-            video: [create(Side::Left.file_name())?, create(Side::Right.file_name())?],
-            audio: audio.then(|| create(AUDIO_FILE)).transpose()?,
-        };
-        open.append(first)?;
-        Ok(open)
+        let files = [open(Side::Left)?, open(Side::Right)?];
+        let lengths = [files[0].metadata()?.len(), files[1].metadata()?.len()];
+        Ok(Track {
+            files: files.map(|file| BufWriter::with_capacity(1 << 20, file)),
+            lengths,
+            last: None,
+        })
     }
 
-    /// How many frame periods are missing between the last frame and `t`.
-    fn missing_before(&self, t: Timestamp) -> i64 {
-        let frame = rig::frame_micros();
-        ((t.micros_since(self.last.timestamp) + frame / 2) / frame - 1).max(0)
-    }
-
-    fn append(&mut self, frame: StereoFrame) -> Result<()> {
-        let missing = self.missing_before(frame.timestamp) as usize;
-        for jpegs in iter::repeat_n(&self.last.jpegs, missing).chain([&frame.jpegs]) {
-            for (writer, jpeg) in self.video.iter_mut().zip(jpegs) {
-                writer.write_all(jpeg)?;
+    /// Appends `frame`, after repeats of the last one for the frames missing
+    /// between them if it `continues` the last one's stretch.
+    fn append(&mut self, frame: StereoFrame, continues: bool) -> Result<Written> {
+        let repeats = match &self.last {
+            Some(last) if continues => {
+                let period = rig::frame_micros();
+                ((frame.timestamp.micros_since(last.timestamp) + period / 2) / period - 1).max(0) as u32
             }
-            self.segment.frames += 1;
+            _ => 0,
+        };
+        let start = self.lengths;
+        if repeats > 0 {
+            let jpegs = self.last.as_ref().expect("checked").jpegs.clone();
+            for _ in 0..repeats {
+                self.write(&jpegs)?;
+            }
         }
-        self.last = frame;
+        let frame_start = self.lengths;
+        self.write(&frame.jpegs)?;
+        let end = self.lengths;
+        self.last = Some(frame);
+        Ok(Written {
+            start,
+            frame: frame_start,
+            end,
+            repeats,
+        })
+    }
+
+    fn write(&mut self, jpegs: &[Arc<[u8]>; 2]) -> Result<()> {
+        for side in Side::BOTH {
+            let jpeg = &jpegs[side.index()];
+            self.files[side.index()].write_all(jpeg)?;
+            self.lengths[side.index()] += jpeg.len() as u64;
+        }
         Ok(())
     }
 
-    fn finish(self) -> Result<Segment> {
-        for writer in self.video.into_iter().chain(self.audio) {
-            writer.into_inner()?;
+    fn flush(&mut self) -> Result<()> {
+        for file in &mut self.files {
+            file.flush()?;
         }
-        Ok(self.segment)
+        Ok(())
+    }
+
+    /// Frees `ranges` of the files: the end of a file is cut off, and
+    /// anything before it is punched out, keeping later bytes where they are.
+    fn cut(&mut self, ranges: [Range<u64>; 2]) -> Result<()> {
+        self.flush()?;
+        for side in Side::BOTH {
+            let range = &ranges[side.index()];
+            let file = self.files[side.index()].get_ref();
+            if range.end == self.lengths[side.index()] {
+                file.set_len(range.start)?;
+                self.lengths[side.index()] = range.start;
+            } else {
+                // SAFETY: fallocate only reads its arguments; the descriptor is
+                // open for as long as `file` is borrowed.
+                let result = unsafe {
+                    libc::fallocate(
+                        file.as_raw_fd(),
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        range.start as libc::off_t,
+                        (range.end - range.start) as libc::off_t,
+                    )
+                };
+                if result != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Stretches of a [`Track`] to cut out, joined while they are adjacent.
+#[derive(Default)]
+struct Cut(Option<[Range<u64>; 2]>);
+
+impl Cut {
+    /// Adds the bytes of each file from `from` up to `to`.
+    fn add(&mut self, track: &mut Track, from: [u64; 2], to: [u64; 2]) -> Result<()> {
+        let ranges = Side::BOTH.map(|side| from[side.index()]..to[side.index()]);
+        if ranges.iter().all(Range::is_empty) {
+            return Ok(());
+        }
+        match &mut self.0 {
+            Some(cut) if Side::BOTH.into_iter().all(|side| cut[side.index()].end == ranges[side.index()].start) => {
+                for side in Side::BOTH {
+                    cut[side.index()].end = ranges[side.index()].end;
+                }
+            }
+            _ => {
+                self.apply(track)?;
+                self.0 = Some(ranges);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, track: &mut Track) -> Result<()> {
+        match self.0.take() {
+            Some(ranges) => track.cut(ranges),
+            None => Ok(()),
+        }
     }
 }
 
@@ -669,6 +798,11 @@ mod tests {
         Timestamp(seconds * 1_000_000)
     }
 
+    /// The time of the `n`th frame.
+    fn frame(n: i64) -> Timestamp {
+        Timestamp(n * rig::frame_micros())
+    }
+
     fn margins() -> Margins {
         Margins {
             before: Duration::from_secs(10),
@@ -677,7 +811,10 @@ mod tests {
     }
 
     fn state(root: &Path, buffer: Duration) -> State {
-        let (_margins, margins) = watch::channel(protocol::DEFAULT_MARGINS);
+        let (_margins, margins) = watch::channel(Margins {
+            before: Duration::ZERO,
+            after: Duration::ZERO,
+        });
         let (_buffer, buffer) = watch::channel(buffer);
         State::new(Recorder {
             root: root.to_owned(),
@@ -686,6 +823,7 @@ mod tests {
             uploads: Arc::new(Notify::new()),
             margins,
             buffer,
+            open_match: watch::channel(None).0,
         })
     }
 
@@ -703,20 +841,44 @@ mod tests {
         }
     }
 
-    fn feed(state: &mut State, timestamp: Timestamp) -> Result<()> {
-        for side in Side::BOTH {
-            for frame in state.pairer.push(CameraFrame {
-                side,
-                timestamp,
-                jpeg: Arc::from([1, 2, 3]),
-            }) {
-                state.frames.push_back(Held::Memory(frame));
-            }
+    fn finalize(match_id: &str, play: Vec<Span>) -> Directive {
+        Directive::Finalize {
+            match_id: match_id.to_owned(),
+            play,
         }
-        if state.session.is_some() {
-            state.release()?;
-        }
-        Ok(())
+    }
+
+    fn span(start: Timestamp, end: Option<Timestamp>) -> Span {
+        Span { start, end }
+    }
+
+    /// The JPEGs of frame `n`: a byte for each side, telling the frames apart.
+    fn jpegs(n: i64) -> [Arc<[u8]>; 2] {
+        [Arc::from([2 * n as u8]), Arc::from([2 * n as u8 + 1])]
+    }
+
+    fn feed(state: &mut State, n: i64) -> Result<()> {
+        state.hold(StereoFrame {
+            timestamp: frame(n),
+            jpegs: jpegs(n),
+        });
+        state.release()
+    }
+
+    fn stored(root: &Path, match_id: &str) -> StoredMatch {
+        let bytes = fs::read(root.join(match_id).join(MANIFEST_FILE)).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The left camera's bytes of `segment`.
+    fn left(root: &Path, match_id: &str, segment: &StoredSegment) -> Vec<u8> {
+        let file = fs::read(root.join(match_id).join(Side::Left.file_name())).unwrap();
+        let range = &segment.video[Side::Left.index()];
+        file[range.start as usize..range.end as usize].to_vec()
+    }
+
+    fn left_bytes(frames: Range<i64>) -> Vec<u8> {
+        frames.map(|n| 2 * n as u8).collect()
     }
 
     #[test]
@@ -757,6 +919,36 @@ mod tests {
     }
 
     #[test]
+    fn restarting_an_open_match_keeps_its_closed_segments() -> Result<()> {
+        let root = temp("restart");
+        let directory = root.join("a");
+        fs::create_dir_all(&directory)?;
+        let segment = StoredSegment {
+            segment: Segment {
+                start: at(1),
+                frames: 2,
+            },
+            video: [0..2, 0..2],
+        };
+        fs::write(
+            directory.join(CLOSED_FILE),
+            serde_json::to_vec(&StoredMatch {
+                audio: true,
+                segments: vec![segment.clone()],
+            })?,
+        )?;
+        fs::write(directory.join(Side::Left.file_name()), [1, 2])?;
+
+        let mut state = state(&root, Duration::from_secs(12));
+        state.start("a".to_owned(), Vec::new())?;
+        let session = state.session.as_ref().unwrap();
+        assert!(session.audio);
+        assert_eq!(session.segments, vec![segment]);
+        assert_eq!(session.track.lengths, [2, 0]);
+        Ok(())
+    }
+
+    #[test]
     fn a_finished_match_is_not_recorded_again() -> Result<()> {
         let root = temp("finished");
         let mut state = state(&root, Duration::from_secs(12));
@@ -765,13 +957,7 @@ mod tests {
             end: Some(at(1)),
         }];
         state.on_guide(record("a", play.clone()), at(1))?;
-        state.on_guide(
-            Directive::Finalize {
-                match_id: "a".to_owned(),
-                play,
-            },
-            at(2),
-        )?;
+        state.on_guide(finalize("a", play), at(2))?;
         assert!(state.session.is_none());
         state.on_guide(record("a", vec![Span { start: at(5), end: None }]), at(6))?;
         assert!(state.session.is_none());
@@ -780,77 +966,136 @@ mod tests {
     }
 
     #[test]
-    fn switching_matches_keeps_frames_the_old_point_does_not_cover() -> Result<()> {
-        let root = temp("switch");
+    fn a_stopped_match_keeps_the_points_it_knows_up_to_the_stop() -> Result<()> {
+        let root = temp("stopped");
         let mut state = state(&root, Duration::from_secs(12));
-        state.on_guide(
-            record(
-                "a",
-                vec![Span {
-                    start: at(0),
-                    end: Some(at(1)),
-                }],
-            ),
-            at(2),
-        )?;
-        feed(&mut state, at(0))?;
-        feed(&mut state, at(1))?;
-        feed(&mut state, at(20))?;
-        let play = vec![Span {
-            start: at(20),
-            end: Some(at(21)),
-        }];
-        state.on_guide(record("b", play.clone()), at(30))?;
-        state.on_guide(
-            Directive::Finalize {
-                match_id: "b".to_owned(),
-                play,
-            },
-            at(31),
-        )?;
-        let manifest = |id: &str| -> MatchManifest {
-            let bytes = fs::read(root.join(id).join(MANIFEST_FILE)).unwrap();
-            serde_json::from_slice(&bytes).unwrap()
-        };
-        let old = manifest("a");
-        assert_eq!(old.segments.len(), 1);
-        assert_eq!(old.segments[0].start, at(0));
-        let new = manifest("b");
-        assert_eq!(new.segments.len(), 1);
-        assert_eq!(new.segments[0].start, at(20));
+        state.on_guide(record("a", vec![span(frame(0), None)]), frame(0))?;
+        for n in 0..10 {
+            feed(&mut state, n)?;
+        }
+        state.on_guide(Directive::Stop { match_id: "b".to_owned() }, frame(5))?;
+        assert!(state.session.is_some(), "only the open match is stopped");
+        state.on_guide(Directive::Stop { match_id: "a".to_owned() }, frame(5))?;
+        assert!(state.session.is_none());
+        let stored = stored(&root, "a");
+        assert_eq!(stored.segments.len(), 1);
+        assert_eq!(left(&root, "a", &stored.segments[0]), left_bytes(0..6));
+        state.on_guide(record("a", vec![span(frame(20), None)]), frame(20))?;
+        assert!(state.session.is_none(), "a stopped match is not recorded again");
         Ok(())
     }
 
     #[test]
-    fn frames_past_the_memory_window_spill_and_can_still_be_kept() -> Result<()> {
-        let root = temp("spill");
+    fn switching_matches_keeps_frames_the_old_point_does_not_cover() -> Result<()> {
+        let root = temp("switch");
+        let mut state = state(&root, Duration::from_secs(12));
+        state.on_guide(record("a", vec![span(frame(0), Some(frame(1)))]), frame(2))?;
+        feed(&mut state, 0)?;
+        feed(&mut state, 1)?;
+        feed(&mut state, 20)?;
+        let play = vec![span(frame(20), Some(frame(21)))];
+        state.on_guide(record("b", play.clone()), frame(30))?;
+        state.on_guide(finalize("b", play), frame(31))?;
+        let old = stored(&root, "a");
+        assert_eq!(old.segments.len(), 1);
+        assert_eq!(old.segments[0].segment.start, frame(0));
+        assert_eq!(left(&root, "a", &old.segments[0]), left_bytes(0..2));
+        let new = stored(&root, "b");
+        assert_eq!(new.segments.len(), 1);
+        assert_eq!(new.segments[0].segment.start, frame(20));
+        assert_eq!(left(&root, "b", &new.segments[0]), left_bytes(20..21));
+        Ok(())
+    }
+
+    #[test]
+    fn undecided_frames_are_kept_where_they_were_written() -> Result<()> {
+        let root = temp("undecided");
         let mut state = state(&root, Duration::ZERO);
-        state.frames.push_back(Held::Memory(StereoFrame {
-            timestamp: at(0),
-            jpegs: [Arc::from([7]), Arc::from([8])],
-        }));
-        state.frames.push_back(Held::Memory(StereoFrame {
-            timestamp: at(2),
-            jpegs: [Arc::from([9]), Arc::from([10])],
-        }));
-        state.spill()?;
-        assert!(matches!(state.frames.front(), Some(Held::Disk(_))));
-        let play = vec![Span {
-            start: at(0),
-            end: Some(at(2)),
-        }];
-        state.on_guide(record("a", play.clone()), at(3))?;
-        state.on_guide(
-            Directive::Finalize {
-                match_id: "a".to_owned(),
-                play,
-            },
-            at(4),
-        )?;
-        let left = fs::read(root.join("a").join(at(0).0.to_string()).join(Side::Left.file_name()))?;
-        assert!(left.windows(1).any(|bytes| bytes == [7]));
-        assert!(left.windows(1).any(|bytes| bytes == [9]));
-        assert!(!root.join(HOLD_DIR).join(format!("{}.left", at(0).0)).exists());
+        let play = vec![span(frame(0), None)];
+        state.on_guide(record("a", play.clone()), frame(3))?;
+        for n in 0..6 {
+            feed(&mut state, n)?;
+        }
+        assert_eq!(state.session.as_ref().unwrap().undecided.len(), 3);
+        state.on_guide(record("a", play), frame(10))?;
+        assert!(state.session.as_ref().unwrap().undecided.is_empty());
+        state.on_guide(finalize("a", vec![span(frame(0), Some(frame(5)))]), frame(11))?;
+        let stored = stored(&root, "a");
+        assert_eq!(stored.segments.len(), 1);
+        assert_eq!(stored.segments[0].segment.frames, 6);
+        assert_eq!(left(&root, "a", &stored.segments[0]), left_bytes(0..6));
+        Ok(())
+    }
+
+    #[test]
+    fn undecided_frames_outside_the_points_are_cut_out() -> Result<()> {
+        let root = temp("cut");
+        let mut state = state(&root, Duration::ZERO);
+        state.on_guide(record("a", vec![span(frame(0), None)]), frame(0))?;
+        for n in 0..13 {
+            feed(&mut state, n)?;
+        }
+        assert_eq!(state.session.as_ref().unwrap().undecided.len(), 13);
+        let play = vec![span(frame(0), Some(frame(2))), span(frame(6), Some(frame(9)))];
+        state.on_guide(finalize("a", play), frame(20))?;
+        let stored = stored(&root, "a");
+        let segments: Vec<_> = stored.segments.iter().map(|stored| stored.segment).collect();
+        assert_eq!(
+            segments,
+            [
+                Segment {
+                    start: frame(0),
+                    frames: 3
+                },
+                Segment {
+                    start: frame(6),
+                    frames: 4
+                },
+            ]
+        );
+        assert_eq!(left(&root, "a", &stored.segments[0]), left_bytes(0..3));
+        assert_eq!(left(&root, "a", &stored.segments[1]), left_bytes(6..10));
+        // The frames after the last point are cut off the end; the ones
+        // between the points are punched out in place.
+        assert_eq!(fs::metadata(root.join("a").join(Side::Left.file_name()))?.len(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_match_carries_on_in_the_files_of_the_one_it_replaces() -> Result<()> {
+        let root = temp("carry");
+        let mut state = state(&root, Duration::ZERO);
+        state.on_guide(record("a", vec![span(frame(0), Some(frame(2)))]), frame(0))?;
+        for n in 0..10 {
+            feed(&mut state, n)?;
+        }
+        state.on_guide(record("b", vec![span(frame(6), None)]), frame(10))?;
+        assert_eq!(state.session.as_ref().unwrap().undecided.len(), 0);
+        let play = vec![span(frame(6), Some(frame(9)))];
+        state.on_guide(finalize("b", play), frame(11))?;
+        let old = stored(&root, "a");
+        assert_eq!(old.segments.len(), 1);
+        assert_eq!(left(&root, "a", &old.segments[0]), left_bytes(0..3));
+        let new = stored(&root, "b");
+        assert_eq!(new.segments.len(), 1);
+        assert_eq!(new.segments[0].segment.start, frame(6));
+        assert_eq!(left(&root, "b", &new.segments[0]), left_bytes(6..10));
+        Ok(())
+    }
+
+    #[test]
+    fn frames_beyond_the_memory_budget_are_decided_early() -> Result<()> {
+        let root = temp("budget");
+        let mut state = state(&root, Duration::from_secs(10));
+        state.memory_budget = 4;
+        state.on_guide(record("a", vec![span(frame(0), None)]), frame(100))?;
+        for n in 0..5 {
+            feed(&mut state, n)?;
+        }
+        assert_eq!(state.frames.len(), 2);
+        assert_eq!(state.held_span(), Duration::from_micros(rig::frame_micros() as u64));
+        let session = state.session.as_ref().unwrap();
+        assert_eq!(session.open.as_ref().unwrap().segment.frames, 3);
         Ok(())
     }
 }

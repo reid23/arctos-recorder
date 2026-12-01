@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use arctos::{Arctos, timestamp};
+use arctos::{Arctos, ClockOffset, timestamp};
 use bytes::Bytes;
 use chrono::Utc;
 use protocol::{
     AudioDevice, AutofocusOutcome, CameraStats, DEFAULT_PREVIEW_QUALITY, Directive, Focus,
-    Instructions, MatchManifest, Timestamp, rig,
+    Instructions, MatchManifest, Side, Timestamp, rig,
 };
 use stitching::JobStatus;
 use stitching::browser::Chromium;
@@ -26,7 +26,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::account::{ACCOUNT_FILE, Account};
 use crate::camera_port::CameraPort;
 use crate::jobs::{Job, Order};
-use crate::performance::{CameraUsage, FrameHistory, Performance};
+use crate::performance::{CameraUsage, FrameHistory, FrameLoss, Performance, PointDelays};
 use crate::settings::{RigSetup, Settings};
 use crate::{live, restream};
 
@@ -34,6 +34,13 @@ use crate::{live, restream};
 /// a match can make a poll take a couple of seconds, so this waits out a few
 /// of those before the preview is taken down.
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Share of a camera's frames dropped over the loss window above which it
+/// is logged.
+const DROPPING: f64 = 0.01;
+/// In degrees Celsius; Raspberry Pis slow down from 80.
+const HOT: f64 = 75.0;
+/// Share of a camera's disk free below which it is logged.
+const LOW_DISK: f64 = 0.1;
 /// Chunks of audio (about 21 ms each) kept for listeners that fall behind.
 const AUDIO_BACKLOG: usize = 64;
 
@@ -56,6 +63,13 @@ pub struct Hub {
     pub performance: watch::Sender<Performance>,
     pub network: Arc<crate::network::Network>,
     pub network_usage: watch::Sender<crate::network::Usage>,
+    /// Arctos's clock relative to this one, which points are stamped with;
+    /// taken as the same until measured.
+    pub arctos_clock: watch::Sender<ClockOffset>,
+    /// Matches cameras are recording though nothing tells them to, such as
+    /// one whose end the base station missed, by camera. They record until
+    /// stopped.
+    pub stray_recordings: watch::Sender<BTreeMap<String, String>>,
     pub expected_camera_software_id: Option<String>,
     /// Only kept on Linux.
     pub camera_port: watch::Sender<CameraPort>,
@@ -63,12 +77,20 @@ pub struct Hub {
     last_seen: Mutex<HashMap<String, Instant>>,
     /// The frame counts each camera reported lately.
     frame_histories: Mutex<HashMap<String, FrameHistory>>,
+    /// What has been logged about each camera, so only changes are.
+    camera_alerts: Mutex<HashMap<String, CameraAlerts>>,
+    point_delays: Mutex<HashMap<String, PointDelays>>,
     /// Display names of matches seen on the scoreboard, by match id.
     match_titles: Mutex<HashMap<String, String>>,
     /// Recordings arriving from the cameras.
     receiving: Mutex<HashMap<RecordingKey, Transfer>>,
     /// Matches the operator has asked to stop recording.
     finish_requests: Mutex<BTreeSet<String>>,
+    /// The match the operator stopped on each camera, which it isn't told
+    /// to record again until it records another.
+    stopped: watch::Sender<HashMap<String, String>>,
+    /// The directive each camera was last given.
+    told: Mutex<HashMap<String, Directive>>,
     job_queue: mpsc::UnboundedSender<Order>,
 }
 
@@ -242,24 +264,38 @@ impl Hub {
             performance: watch::Sender::default(),
             network: Arc::default(),
             network_usage: watch::Sender::new(crate::network::Usage::measuring()),
+            stray_recordings: watch::Sender::default(),
+            arctos_clock: watch::Sender::new(ClockOffset {
+                micros: 0,
+                round_trip: Duration::ZERO,
+            }),
             expected_camera_software_id,
             camera_port: watch::Sender::default(),
             links: Mutex::default(),
             last_seen: Mutex::default(),
             frame_histories: Mutex::default(),
+            camera_alerts: Mutex::default(),
+            point_delays: Mutex::default(),
             match_titles: Mutex::default(),
             receiving: Mutex::default(),
             finish_requests: Mutex::default(),
+            stopped: watch::Sender::default(),
+            told: Mutex::default(),
             job_queue,
         }
     }
 
     pub fn update_settings(&self, update: impl FnOnce(&mut Settings)) {
+        let mut changes = Vec::new();
         let changed = self.settings.send_if_modified(|settings| {
             let before = settings.clone();
             update(settings);
+            changes = before.changes_to(settings);
             *settings != before
         });
+        if !changes.is_empty() {
+            tracing::info!("settings changed: {}", changes.join("; "));
+        }
         if changed && let Err(e) = self.settings.borrow().save(&self.paths.settings()) {
             tracing::error!("saving settings: {e:#}");
         }
@@ -363,6 +399,20 @@ impl Hub {
                             .unwrap()
                             .is_some_and(|last| last.elapsed() < ONLINE_TIMEOUT)
                     });
+                    if status.online != online {
+                        if online {
+                            tracing::info!("camera {camera} is online");
+                        } else {
+                            tracing::warn!("camera {camera} has gone quiet; it last polled {:.0} s ago", last_seen[camera].elapsed().as_secs_f64());
+                        }
+                    }
+                    if status.hearing_audio != hearing_audio {
+                        if hearing_audio {
+                            tracing::info!("hearing camera {camera}'s microphone");
+                        } else {
+                            tracing::warn!("camera {camera}'s microphone has gone quiet");
+                        }
+                    }
                     changed |= status.online != online || status.hearing_audio != hearing_audio;
                     status.online = online;
                     status.hearing_audio = hearing_audio;
@@ -425,18 +475,41 @@ impl Hub {
         if settings.swaps_sides(camera) {
             losses.reverse();
         }
-        self.performance.send_modify(|performance| {
-            performance
-                .cameras
-                .insert(camera.to_owned(), CameraUsage::new(stats, losses));
-        });
         let field = settings.cameras.get(camera).and_then(|c| c.field.as_ref());
         let setup = settings.cameras.get(camera).map(|c| c.setup.clone()).unwrap_or_default();
         let fields = self.fields.borrow();
         let field_status = field.and_then(|field| fields.get(field));
+        let directive = self.camera_directive(
+            camera,
+            field_status.map_or(Directive::Idle, |status| status.directive.clone()),
+            stats.recording.as_deref(),
+        );
+        self.told.lock().unwrap().insert(camera.to_owned(), directive.clone());
+        self.log_camera_changes(camera, &directive, stats, &losses);
+        let point_delay = {
+            let mut point_delays = self.point_delays.lock().unwrap();
+            let delays = point_delays.entry(camera.to_owned()).or_default();
+            for (point, delay) in delays.tell(&directive, timestamp(Utc::now())) {
+                tracing::info!(
+                    "{camera} heard of point {point} {:.2} s after it started",
+                    delay.as_secs_f64()
+                );
+            }
+            delays.typical()
+        };
+        self.performance.send_modify(|performance| {
+            performance
+                .cameras
+                .insert(camera.to_owned(), CameraUsage::new(stats, losses, point_delay));
+        });
+        let confirmed_at = if matches!(directive, Directive::Stop { .. }) {
+            timestamp(Utc::now())
+        } else {
+            field_status.map_or(Timestamp(0), |status| status.confirmed_at)
+        };
         Ok(Some(Instructions {
-            directive: field_status.map_or(Directive::Idle, |status| status.directive.clone()),
-            confirmed_at: field_status.map_or(Timestamp(0), |status| status.confirmed_at),
+            directive,
+            confirmed_at,
             audio_device: settings.audio_device(camera).to_owned(),
             record_quality: settings.recording.camera_quality,
             preview_size: rig::DEFAULT_PREVIEW_SIZE,
@@ -448,10 +521,132 @@ impl Hub {
         }))
     }
 
+    fn log_camera_changes(&self, camera: &str, directive: &Directive, stats: &CameraStats, losses: &[FrameLoss; 2]) {
+        let mut alerts = self.camera_alerts.lock().unwrap();
+        let alerts = alerts.entry(camera.to_owned()).or_default();
+        let told = match directive {
+            Directive::Idle => "idle".to_owned(),
+            Directive::Record { match_id, .. } => format!("record {match_id}"),
+            Directive::Finalize { match_id, .. } => format!("finish {match_id}"),
+            Directive::Stop { match_id } => format!("stop {match_id}"),
+        };
+        if alerts.told.as_ref() != Some(&told) {
+            tracing::info!("telling {camera} to {told}");
+            alerts.told = Some(told);
+        }
+        for (side, loss) in Side::BOTH.into_iter().zip(losses) {
+            let dropping = loss.dropped.is_some_and(|share| share > DROPPING);
+            if dropping != alerts.dropping[side.index()] {
+                match loss.dropped.filter(|_| dropping) {
+                    Some(share) => tracing::warn!("{camera}'s {side:?} camera is dropping {:.1}% of its frames", share * 100.0),
+                    None => tracing::info!("{camera}'s {side:?} camera has stopped dropping frames"),
+                }
+                alerts.dropping[side.index()] = dropping;
+            }
+        }
+        let hot = stats.temperature.is_some_and(|temperature| temperature >= HOT);
+        if hot != alerts.hot {
+            match stats.temperature.filter(|_| hot) {
+                Some(temperature) => tracing::warn!("{camera} is at {temperature:.0} °C"),
+                None => tracing::info!("{camera} has cooled down"),
+            }
+            alerts.hot = hot;
+        }
+        let low_disk = stats
+            .disk
+            .is_some_and(|disk| disk.total > 0 && ((disk.total - disk.used) as f64) < LOW_DISK * disk.total as f64);
+        if low_disk != alerts.low_disk {
+            match stats.disk.filter(|_| low_disk) {
+                Some(disk) => tracing::warn!(
+                    "{camera}'s disk is nearly full: {:.1} GB free",
+                    (disk.total - disk.used) as f64 / 1e9
+                ),
+                None => tracing::info!("{camera}'s disk has room again"),
+            }
+            alerts.low_disk = low_disk;
+        }
+    }
+
+    /// What `camera` is told to do: its field's `directive`, except about a
+    /// match the operator stopped on it. Notes whether it is `recording` a
+    /// match it isn't told about.
+    fn camera_directive(&self, camera: &str, directive: Directive, recording: Option<&str>) -> Directive {
+        self.stopped.send_if_modified(|stopped| {
+            let moved_on = stopped
+                .get(camera)
+                .is_some_and(|stopped_match| recording.is_some_and(|recording| recording != stopped_match));
+            if moved_on {
+                stopped.remove(camera);
+            }
+            moved_on
+        });
+        let directive = self.stopped_directive(camera, directive, recording);
+        let stray = recording.filter(|recording| directive.match_id() != Some(*recording));
+        self.stray_recordings.send_if_modified(|strays| {
+            let before = strays.get(camera).cloned();
+            match stray {
+                Some(stray) => strays.insert(camera.to_owned(), stray.to_owned()),
+                None => strays.remove(camera),
+            };
+            let changed = strays.get(camera) != before.as_ref();
+            if changed && let Some(stray) = stray {
+                tracing::warn!("{camera} is recording {stray}, which its field isn't; it records until stopped");
+            }
+            changed
+        });
+        directive
+    }
+
+    /// `directive`, unless it is about the match the operator stopped on
+    /// `camera`: then the camera is told to stop it while `recording` it,
+    /// and otherwise not to record it.
+    fn stopped_directive(&self, camera: &str, directive: Directive, recording: Option<&str>) -> Directive {
+        match self.stopped.borrow().get(camera) {
+            Some(stopped_match) if recording == Some(stopped_match.as_str()) => Directive::Stop {
+                match_id: stopped_match.clone(),
+            },
+            Some(stopped_match) if directive.match_id() == Some(stopped_match.as_str()) => Directive::Idle,
+            _ => directive,
+        }
+    }
+
+    /// Whether `camera`, `recording` what it says, has a different directive
+    /// coming than it was last given.
+    pub fn has_news_for(&self, camera: &str, recording: Option<&str>) -> bool {
+        let field_directive = {
+            let settings = self.settings.borrow();
+            let fields = self.fields.borrow();
+            settings
+                .cameras
+                .get(camera)
+                .and_then(|camera| camera.field.as_ref())
+                .and_then(|field| fields.get(field))
+                .map_or(Directive::Idle, |status| status.directive.clone())
+        };
+        let directive = self.stopped_directive(camera, field_directive, recording);
+        self.told.lock().unwrap().get(camera) != Some(&directive)
+    }
+
+    /// Changes that can give a camera a new directive: to the settings, the
+    /// fields, and the matches the operator stopped.
+    pub fn directive_changes(&self) -> (watch::Receiver<Settings>, watch::Receiver<BTreeMap<String, FieldStatus>>, watch::Receiver<HashMap<String, String>>) {
+        (self.settings.subscribe(), self.fields.subscribe(), self.stopped.subscribe())
+    }
+
+    /// Stops `camera` recording `match_id` on its next poll, keeping the
+    /// points it knows of, and keeps it from recording that match again.
+    pub fn stop_recording(&self, camera: &str, match_id: &str) {
+        tracing::info!("the operator stopped {camera} recording {match_id}");
+        self.stopped.send_modify(|stopped| {
+            stopped.insert(camera.to_owned(), match_id.to_owned());
+        });
+    }
+
     /// Ends the recording of `match_id` on the next poll of its field. Arctos
     /// is left as it is; this is the operator's own confirmation that the
     /// match is over.
     pub fn finish_recording(&self, match_id: &str) {
+        tracing::info!("the operator finished the recording of {match_id}");
         self.finish_requests.lock().unwrap().insert(match_id.to_owned());
     }
 
@@ -467,7 +662,7 @@ impl Hub {
     }
 
     /// A match's display name; its id if it wasn't seen on the scoreboard.
-    fn match_title(&self, match_id: &str) -> String {
+    pub fn match_title(&self, match_id: &str) -> String {
         self.match_titles
             .lock()
             .unwrap()
@@ -545,6 +740,7 @@ impl Hub {
             title: self.match_title(&key.match_id),
             stitch: (**link.stitch.borrow()).clone(),
             manifest,
+            arctos_clock_micros: self.arctos_clock.borrow().micros,
         };
         recording.save(&dir)?;
         self.receiving.lock().unwrap().remove(&key);
@@ -573,9 +769,49 @@ impl Hub {
     pub fn set_job_status(&self, key: &RecordingKey, status: JobStatus) {
         self.jobs.send_modify(|jobs| {
             if let Some(job) = jobs.iter_mut().find(|job| &job.key == key) {
+                if std::mem::discriminant(&job.status) != std::mem::discriminant(&status) {
+                    tracing::info!(
+                        "{} from {}: {} -> {}",
+                        key.match_id,
+                        key.camera,
+                        StepName(&job.status),
+                        StepName(&status)
+                    );
+                }
                 job.status = status;
             }
         });
+    }
+}
+
+/// What has been logged about a camera.
+#[derive(Default)]
+struct CameraAlerts {
+    told: Option<String>,
+    /// Indexed by [`Side::index`].
+    dropping: [bool; 2],
+    hot: bool,
+    low_disk: bool,
+}
+
+/// A job's step without its progress, for logs.
+struct StepName<'a>(&'a JobStatus);
+
+impl std::fmt::Display for StepName<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self.0 {
+            JobStatus::Receiving(_) => "receiving",
+            JobStatus::Queued => "queued",
+            JobStatus::Encoding(_) => "encoding",
+            JobStatus::StitchLater => "waiting to be stitched",
+            JobStatus::UploadLater => "waiting to be uploaded",
+            JobStatus::Sending(_) => "sending to the cloud",
+            JobStatus::Stitching(_) => "stitching",
+            JobStatus::Uploading(_) => "uploading",
+            JobStatus::Done => "done",
+            JobStatus::Failed(_) => "failed",
+        };
+        formatter.write_str(name)
     }
 }
 
@@ -629,9 +865,12 @@ mod tests {
         let stats = CameraStats {
             cpu: None,
             memory: None,
+            disk: None,
             temperature: None,
             frames: Default::default(),
             autofocus: None,
+            buffer: None,
+            recording: None,
             link: None,
         };
         let given = || {
@@ -639,16 +878,80 @@ mod tests {
             serde_json::from_value::<RigSetup>(instructions.setup).unwrap()
         };
 
-        hub.register("ar-1", address, calibration.clone(), None, Vec::new());
+        hub.register("ar-1", address, None, calibration.clone(), None, Vec::new());
         assert_eq!(given(), ours, "a camera that keeps no setup is given this computer's");
 
         let theirs = RigSetup {
             audio_device: Some("plughw:CARD=USB,DEV=0".to_owned()),
             ..RigSetup::default()
         };
-        hub.register("ar-1", address, calibration, Some(theirs.clone()), Vec::new());
+        hub.register("ar-1", address, None, calibration, Some(theirs.clone()), Vec::new());
         assert_eq!(hub.settings.borrow().cameras["ar-1"].setup, theirs);
         assert_eq!(given(), theirs);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_match_is_stopped_then_not_recorded_again_until_another_is() {
+        let root = std::env::temp_dir().join(format!("bsw-hub-stop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::new(root.clone(), root.join("recordings")).unwrap();
+        let arctos = Arctos::from_env().unwrap();
+        let account = Account::load(arctos.clone(), paths.account()).unwrap();
+        let (job_queue, _jobs) = mpsc::unbounded_channel();
+        let hub = Hub::new(paths, arctos, account, Settings::default(), job_queue);
+        let record = |match_id: &str| Directive::Record {
+            match_id: match_id.to_owned(),
+            play: Vec::new(),
+        };
+        let strays = || hub.stray_recordings.borrow().clone();
+
+        assert_eq!(hub.camera_directive("ar-1", Directive::Idle, Some("old")), Directive::Idle);
+        assert_eq!(strays(), BTreeMap::from([("ar-1".to_owned(), "old".to_owned())]));
+
+        hub.stop_recording("ar-1", "old");
+        assert_eq!(
+            hub.camera_directive("ar-1", Directive::Idle, Some("old")),
+            Directive::Stop { match_id: "old".to_owned() }
+        );
+        assert!(strays().is_empty(), "it is being stopped");
+        assert_eq!(hub.camera_directive("ar-1", record("old"), None), Directive::Idle);
+
+        assert_eq!(hub.camera_directive("ar-1", record("new"), Some("new")), record("new"));
+        assert_eq!(hub.camera_directive("ar-1", record("old"), None), record("old"), "forgotten once another match records");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_camera_has_news_once_its_directive_differs_from_the_last_it_was_given() {
+        let root = std::env::temp_dir().join(format!("bsw-hub-news-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::new(root.clone(), root.join("recordings")).unwrap();
+        let arctos = Arctos::from_env().unwrap();
+        let account = Account::load(arctos.clone(), paths.account()).unwrap();
+        let (job_queue, _jobs) = mpsc::unbounded_channel();
+        let hub = Arc::new(Hub::new(paths, arctos, account, Settings::default(), job_queue));
+        let calibration = Calibration::nominal([Orientation::default(); 2]);
+        hub.register("ar-1", IpAddr::from([10, 42, 0, 2]), None, calibration, None, Vec::new());
+        let stats = CameraStats {
+            cpu: None,
+            memory: None,
+            disk: None,
+            temperature: None,
+            frames: Default::default(),
+            autofocus: None,
+            buffer: None,
+            recording: Some("old".to_owned()),
+            link: None,
+        };
+        assert!(hub.has_news_for("ar-1", Some("old")), "it hasn't been told anything");
+        hub.instructions("ar-1", &stats).unwrap().unwrap();
+        assert!(!hub.has_news_for("ar-1", Some("old")));
+        hub.stop_recording("ar-1", "old");
+        assert!(hub.has_news_for("ar-1", Some("old")));
+        let instructions = hub.instructions("ar-1", &stats).unwrap().unwrap();
+        assert_eq!(instructions.directive, Directive::Stop { match_id: "old".to_owned() });
+        assert!(!hub.has_news_for("ar-1", Some("old")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
