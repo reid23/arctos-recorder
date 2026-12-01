@@ -135,6 +135,7 @@ pub async fn stream(
         .args(audio.input_args())
         .args(["-map", "0:v"])
         .args(encoding.output_args)
+        .args(encoding.constant_bitrate_args)
         .args(["-r", &fps, "-fps_mode", "cfr", "-g", &fps])
         .args(bitrate_args(bitrate))
         .args(AUDIO_OUTPUT_ARGS)

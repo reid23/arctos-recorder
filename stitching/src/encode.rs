@@ -144,6 +144,18 @@ impl Codec {
 
     /// Output arguments encoding live video quickly, with no frames that
     /// wait for later ones; the bit rate is up to the caller.
+    /// Holds the live bitrate steady, as stream servers ask, instead of
+    /// spending less on quiet pictures. VideoToolbox's constant bitrate
+    /// needs newer Macs than the rest of the app, so it isn't asked for.
+    fn constant_bitrate_args(self) -> &'static [&'static str] {
+        match self {
+            Codec::Nvenc => &["-rc", "cbr"],
+            Codec::Vaapi => &["-rc_mode", "CBR"],
+            Codec::VideoToolbox => &[],
+            Codec::Software => &["-x264-params", "nal-hrd=cbr"],
+        }
+    }
+
     fn live_output_args(self) -> &'static [&'static str] {
         match self {
             Codec::Nvenc => &[
@@ -168,6 +180,8 @@ pub struct LiveEncoding {
     pub input_args: &'static [&'static str],
     /// ffmpeg arguments for the output's video, but for its bit rate.
     pub output_args: &'static [&'static str],
+    /// ffmpeg arguments keeping the bitrate steady, for stream servers.
+    pub constant_bitrate_args: &'static [&'static str],
 }
 
 impl LiveEncoding {
@@ -177,6 +191,7 @@ impl LiveEncoding {
         Ok(LiveEncoding {
             input_args: codec.input_args(),
             output_args: codec.live_output_args(),
+            constant_bitrate_args: codec.constant_bitrate_args(),
         })
     }
 }

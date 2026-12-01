@@ -293,6 +293,13 @@ impl Settings {
             if before == after {
                 return;
             }
+            let seconds = |value: &serde_json::Value| {
+                serde_json::from_value::<Duration>(value.clone()).ok().map(|duration| duration.as_secs_f64())
+            };
+            if let (Some(before), Some(after)) = (seconds(before), seconds(after)) {
+                changes.push(format!("{path}: {before} s -> {after} s"));
+                return;
+            }
             if let (serde_json::Value::Object(before), serde_json::Value::Object(after)) = (before, after) {
                 let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
                 for key in keys {
@@ -416,8 +423,16 @@ mod tests {
         after.stitching = Stitching::Cloud;
         after.cloud.token = "secret".to_owned();
         after.panes.side_width += 10.0;
+        after.recording.buffer = Duration::from_millis(5500);
         let changes = before.changes_to(&after);
-        assert_eq!(changes, ["cloud.token changed", "stitching: \"local\" -> \"cloud\""]);
+        assert_eq!(
+            changes,
+            [
+                "cloud.token changed",
+                "recording.buffer: 6 s -> 5.5 s",
+                "stitching: \"local\" -> \"cloud\""
+            ]
+        );
     }
 
     #[test]

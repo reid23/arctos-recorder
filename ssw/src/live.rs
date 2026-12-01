@@ -52,7 +52,7 @@ pub async fn run(mut socket: WebSocket, arctos: &Arctos) -> Result<()> {
             "low_delay",
         ])
         .args(["-f", "mpegts", "-i", "-"])
-        // Frames keep their (irregular) timestamps; a fine time base keeps
+        // Frames keep their timestamps; a fine time base keeps
         // close ones from colliding.
         .args(["-fps_mode", "passthrough", "-enc_time_base", "1/90000"])
         .args(["-map", "0:v:0", "-f", "rawvideo", "-"])

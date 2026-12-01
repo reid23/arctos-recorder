@@ -300,7 +300,10 @@ async fn forward(
         .args(output_args)
         .args(restream::bitrate_args(forwarding.forward_bitrate))
         .args(["-g", &fps, "-color_range", "pc"])
-        .args(["-fps_mode", "passthrough", "-f", "mpegts", "-"])
+        // A steady rate, repeating previews to fill it: the encoder shares
+        // the bitrate out per frame at the rate it's given, so frames
+        // arriving at their own irregular times would get a fraction of it.
+        .args(["-r", &fps, "-fps_mode", "cfr", "-f", "mpegts", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
