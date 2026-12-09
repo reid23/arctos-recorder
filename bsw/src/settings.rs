@@ -141,7 +141,7 @@ impl RecordingSettings {
     pub const CAMERA_QUALITIES: RangeInclusive<u8> = 50..=100;
     /// Of each margin, in seconds.
     pub const MARGINS: RangeInclusive<f64> = 0.0..=20.0;
-    /// In seconds. The buffer takes about 16 MB of a camera's memory a
+    /// In seconds. The buffer takes about 60 MB of a camera's memory a
     /// second at the default JPEG quality.
     pub const BUFFERS: RangeInclusive<f64> = 1.0..=6.0;
     /// In seconds: the finest step the margins and buffer are set in, and

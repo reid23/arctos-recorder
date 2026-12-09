@@ -7,8 +7,12 @@ if [ "$1" = configure ]; then
     if [ ! -e /etc/csw/calibration.json ]; then
         install -Dm644 /usr/share/csw/calibration.json /etc/csw/calibration.json
     fi
+    # Recordings are deleted once uploaded; without telling the SSD at once,
+    # its free space fills with stale blocks and its writes stall.
+    sed -i -E '/^\S+\s+\/\s/{/(\s|,)discard(,|\s)/!s/^(\S+\s+\/\s+\S+\s+\S+)/\1,discard/}' /etc/fstab
     systemctl enable csw.service
     if [ -d /run/systemd/system ]; then
+        mount -o remount,discard /
         systemctl disable --now arctos-recovery-agent.service 2>/dev/null || true
         systemctl daemon-reload
         systemctl restart systemd-journald.service

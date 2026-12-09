@@ -159,6 +159,7 @@ async fn preview(
                 continue;
             };
             hub.network.camera_received(&camera, message.len() as u64);
+            link.live_traffic.add(message.len() as u64);
             match PreviewMessage::decode(message) {
                 Some(PreviewMessage::Frame(PreviewFrame {
                     side,

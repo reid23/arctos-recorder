@@ -122,6 +122,7 @@ async fn main() -> Result<()> {
     let (margins, margins_rx) = watch::channel(DEFAULT_MARGINS);
     let (buffer, buffer_rx) = watch::channel(DEFAULT_BUFFER);
     let (open_match, open_match_rx) = watch::channel(None);
+    let (upload_megabits, upload_megabits_rx) = watch::channel(None);
     Recorder {
         root: recordings.clone(),
         audio: capturing_audio.clone(),
@@ -171,11 +172,12 @@ async fn main() -> Result<()> {
             audio: live_audio_rx,
         },
     ));
+    tokio::spawn(stats::log_load());
     tokio::spawn(upload::run(
         base.clone(),
         recordings,
         uploads,
-        recording.clone(),
+        upload_megabits_rx,
     ));
 
     let controlled = Controlled {
@@ -187,6 +189,7 @@ async fn main() -> Result<()> {
         focus,
         margins,
         buffer,
+        upload_megabits,
         recording,
     };
     let reporter = Reporter::new(counters, autofocus_rx, open_match_rx, recordings_dir);
@@ -213,6 +216,7 @@ struct Controlled {
     focus: watch::Sender<Option<Focus>>,
     margins: watch::Sender<Margins>,
     buffer: watch::Sender<Duration>,
+    upload_megabits: watch::Sender<Option<u32>>,
     /// Set while a match is being recorded. The clock is not stepped then.
     recording: Arc<AtomicBool>,
 }
@@ -312,6 +316,7 @@ async fn follow_instructions(
                 controlled.focus.send_replace(Some(instructions.focus));
                 controlled.margins.send_replace(instructions.margins);
                 controlled.buffer.send_replace(instructions.buffer);
+                controlled.upload_megabits.send_replace(instructions.upload_megabits);
                 if let Err(e) = setup.keep(instructions.setup) {
                     tracing::warn!("keeping the rig's setup: {e:#}");
                 }

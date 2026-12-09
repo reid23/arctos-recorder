@@ -21,3 +21,6 @@ serde_json.workspace = true
 sha2 = "0.10"
 tokio.workspace = true
 url = "2"
+
+[dev-dependencies]
+axum.workspace = true

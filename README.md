@@ -168,9 +168,9 @@ reasonable quality level), this is 0.67Gbps of data to store. If we
 take $\Delta t = 10\mathrm{s}$, we get that our buffer will be
 836MB. We have 2gb of ram, so this should be feasible.
 
-Once the match ends, the video (with all the points concatenated) gets
-uploaded to the base station. Once the base station confirms receipt, 
-the files are deleted from the camera.
+Each point gets uploaded to the base station once it ends, while the
+match goes on recording. Once the match ends and the base station
+confirms receipt of all of it, the files are deleted from the camera.
 
 ### `bsw` logic
 
@@ -286,8 +286,8 @@ while they are on the network; assign each a field and it records that
 field's matches. A camera keeps recording a match until it hears the
 match ended; if it records one its field isn't (say the base station
 restarted and missed the end), its box says so, and Stop recording
-finishes it with the points it knows. When a match ends the camera
-uploads its recording, and
+finishes it with the points it knows. The camera uploads each point
+once it ends, and when the match ends
 the base station stitches it (or has the cloud server stitch it) and
 uploads it to the match on Arctos (see Jobs). One recording can be
 stitched while another uploads, and stitching gives way to the live

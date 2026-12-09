@@ -427,7 +427,7 @@ pub fn stream_name(server: &str) -> String {
     }
 }
 
-fn link_megabits(interface: &str) -> Option<u32> {
+pub fn link_megabits(interface: &str) -> Option<u32> {
     if interface.is_empty() || interface.contains('/') {
         return None;
     }

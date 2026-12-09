@@ -17,13 +17,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use protocol::{Span, Timestamp};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 pub use auth::{REDIRECT_PATH, TokenSource, Tokens, User};
 
@@ -33,6 +34,10 @@ const DEFAULT_URL: &str = "https://events.californiajugger.org";
 const CLOCK_PROBES: usize = 5;
 /// Arctos rejects upload chunks larger than 16 MiB.
 const CHUNK_BYTES: usize = 8 << 20;
+/// Upload chunks sent at once. Arctos spends seconds on each chunk, so one
+/// at a time leaves the connection mostly idle; each one in flight also
+/// holds one of Arctos's few workers.
+const CHUNKS_IN_FLIGHT: usize = 4;
 
 /// Bytes exchanged with Arctos since this client was created.
 #[derive(Default)]
@@ -252,8 +257,7 @@ impl Arctos {
             encode(tournament),
             encode(match_id)
         );
-        let mut file = tokio::fs::File::open(video).await?;
-        let size = file.metadata().await?.len() as usize;
+        let size = tokio::fs::metadata(video).await?.len() as usize;
         let total_chunks = size.div_ceil(CHUNK_BYTES);
 
         let request = self.http.post(&uploads).json(&json!({
@@ -266,19 +270,27 @@ impl Arctos {
         let upload: Upload = self.send(request, token).await?;
         let upload = format!("{uploads}/{}", encode(&upload.upload_id));
 
-        for index in 0..total_chunks {
-            let mut chunk = Vec::with_capacity(CHUNK_BYTES);
-            (&mut file)
-                .take(CHUNK_BYTES as u64)
-                .read_to_end(&mut chunk)
-                .await?;
-            let request = self
-                .http
-                .put(format!("{upload}/chunks/{index}"))
-                .header(CONTENT_TYPE, "application/octet-stream")
-                .body(chunk);
-            self.send::<serde_json::Value>(request, token).await?;
-            progress((index + 1) as f32 / total_chunks as f32);
+        let upload = &upload;
+        let mut sent = futures_util::stream::iter(0..total_chunks)
+            .map(|index| async move {
+                let mut file = tokio::fs::File::open(video).await?;
+                file.seek(SeekFrom::Start((index * CHUNK_BYTES) as u64))
+                    .await?;
+                let mut chunk = Vec::with_capacity(CHUNK_BYTES);
+                file.take(CHUNK_BYTES as u64).read_to_end(&mut chunk).await?;
+                let request = self
+                    .http
+                    .put(format!("{upload}/chunks/{index}"))
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .body(chunk);
+                self.send::<serde_json::Value>(request, token).await
+            })
+            .buffer_unordered(CHUNKS_IN_FLIGHT);
+        let mut chunks_sent = 0;
+        while let Some(result) = sent.next().await {
+            result?;
+            chunks_sent += 1;
+            progress(chunks_sent as f32 / total_chunks as f32);
         }
 
         let request = self.http.post(format!("{upload}/complete"));
@@ -500,6 +512,92 @@ mod tests {
         assert_eq!(offset.round_trip, Duration::from_millis(300));
         assert_eq!(offset.local(Timestamp(10_000_000)), Timestamp(5_000_000));
         assert_eq!(offset.arctos(Timestamp(5_000_000)), Timestamp(10_000_000));
+    }
+
+    #[tokio::test]
+    async fn footage_goes_up_a_few_chunks_at_a_time_and_completes_once_all_arrive() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use axum::Router;
+        use axum::extract::{Path as UrlPath, State};
+        use axum::routing::{post, put};
+
+        #[derive(Default)]
+        struct Received {
+            chunks: Mutex<BTreeMap<usize, Bytes>>,
+            in_flight: AtomicU64,
+            most_in_flight: AtomicU64,
+            /// The chunks there were when the upload was completed.
+            completed_with: Mutex<Option<usize>>,
+        }
+        type Shared = State<Arc<Received>>;
+        async fn begin() -> axum::Json<serde_json::Value> {
+            axum::Json(json!({ "upload_id": "upload" }))
+        }
+        async fn chunk(
+            State(received): Shared,
+            UrlPath(index): UrlPath<usize>,
+            body: Bytes,
+        ) -> axum::Json<serde_json::Value> {
+            let in_flight = received.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            received.most_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            received.chunks.lock().unwrap().insert(index, body);
+            received.in_flight.fetch_sub(1, Ordering::SeqCst);
+            axum::Json(json!({ "received": index }))
+        }
+        async fn complete(State(received): Shared) -> axum::Json<serde_json::Value> {
+            let chunks = received.chunks.lock().unwrap().len();
+            *received.completed_with.lock().unwrap() = Some(chunks);
+            axum::Json(json!({ "camera_uuid": "camera" }))
+        }
+        let uploads = "/api/v1/tournaments/t/matches/m/footage/uploads";
+        let received = Arc::new(Received::default());
+        let app = Router::new()
+            .route(uploads, post(begin))
+            .route(&format!("{uploads}/upload/chunks/{{index}}"), put(chunk))
+            .route(&format!("{uploads}/upload/complete"), post(complete))
+            .layer(axum::extract::DefaultBodyLimit::max(CHUNK_BYTES))
+            .with_state(received.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let total_chunks = CHUNKS_IN_FLIGHT + 2;
+        let contents: Vec<u8> = (0..(total_chunks - 1) * CHUNK_BYTES + 1)
+            .map(|byte| (byte % 251) as u8)
+            .collect();
+        let video = std::env::temp_dir().join(format!("arctos-upload-test-{}", std::process::id()));
+        std::fs::write(&video, &contents).unwrap();
+        let arctos = Arctos {
+            url,
+            http: Client::new(),
+            headers: HeaderMap::new(),
+            traffic: Arc::default(),
+        };
+        let footage = Footage {
+            tournament: "t",
+            match_id: "m",
+            camera: "ar-1",
+            video: &video,
+            anchors: &[],
+        };
+        let mut progress = Vec::new();
+        let uploaded = arctos
+            .upload_footage(&"token".to_owned(), &footage, |portion| progress.push(portion))
+            .await;
+        std::fs::remove_file(&video).unwrap();
+        uploaded.unwrap();
+
+        let chunks = received.chunks.lock().unwrap();
+        assert_eq!(chunks.keys().copied().collect::<Vec<_>>(), (0..total_chunks).collect::<Vec<_>>());
+        assert_eq!(chunks.values().flatten().copied().collect::<Vec<_>>(), contents);
+        assert_eq!(*received.completed_with.lock().unwrap(), Some(total_chunks));
+        assert_eq!(received.most_in_flight.load(Ordering::SeqCst), CHUNKS_IN_FLIGHT as u64);
+        assert_eq!(progress.len(), total_chunks);
+        assert!(progress.is_sorted());
+        assert_eq!(progress.last(), Some(&1.0));
     }
 
     #[test]

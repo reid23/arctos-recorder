@@ -2,10 +2,12 @@
 //! the Pi's CPU, memory, disk and temperature, how many frames each camera
 //! dropped, the match being recorded and how far back its footage held in
 //! memory reaches, where autofocusing put the lenses, and the network link
-//! that reaches the base station.
+//! that reaches the base station. Also logs how loaded the Pi is.
 
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use std::ffi::CString;
 use std::net::Ipv4Addr;
@@ -190,14 +192,24 @@ fn read_cpu_times() -> Option<CpuTimes> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CpuTimes {
     busy: u64,
+    /// Idle while a disk read or write was outstanding.
+    iowait: u64,
     total: u64,
 }
 
 impl CpuTimes {
     fn busy_share_since(&self, earlier: &CpuTimes) -> Option<f64> {
+        self.share_since(earlier, |times| times.busy)
+    }
+
+    fn iowait_share_since(&self, earlier: &CpuTimes) -> Option<f64> {
+        self.share_since(earlier, |times| times.iowait)
+    }
+
+    fn share_since(&self, earlier: &CpuTimes, part: impl Fn(&CpuTimes) -> u64) -> Option<f64> {
         let total = self.total.checked_sub(earlier.total).filter(|&total| total > 0)?;
-        let busy = self.busy.checked_sub(earlier.busy)?;
-        Some(busy as f64 / total as f64)
+        let part = part(self).checked_sub(part(earlier))?;
+        Some(part as f64 / total as f64)
     }
 }
 
@@ -219,6 +231,7 @@ fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
     let total: u64 = ticks.iter().sum();
     Some(CpuTimes {
         busy: total - idle - iowait,
+        iowait,
         total,
     })
 }
@@ -244,12 +257,33 @@ fn parse_temperature(text: &str) -> Option<f64> {
 
 /// Uploads wait above this share of the CPU, so recording keeps the cores.
 const UPLOAD_CPU_LIMIT: f64 = 0.9;
-/// Uploads wait when less than this much memory is available.
-const UPLOAD_MEMORY_FLOOR: u64 = 200 << 20;
+/// Uploads wait when less than this much memory is available: well under the
+/// recorder's `MEMORY_RESERVE`, which the frames waiting in memory leave
+/// available, so only a real shortage stops them. An upload itself takes a
+/// few MB; the file it reads is page cache, which counts as available.
+const UPLOAD_MEMORY_FLOOR: u64 = 64 << 20;
 
 /// Whether the Pi is too busy for an upload to run alongside recording.
 pub struct Pressure {
     cpu: Option<CpuTimes>,
+}
+
+/// What the Pi is short of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shortage {
+    /// The share of the CPU busy since the previous check.
+    Cpu(f64),
+    /// The bytes of memory available.
+    Memory(u64),
+}
+
+impl fmt::Display for Shortage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Shortage::Cpu(share) => write!(formatter, "the CPU is {:.0}% busy", share * 100.0),
+            Shortage::Memory(bytes) => write!(formatter, "only {} MiB of memory is available", bytes >> 20),
+        }
+    }
 }
 
 impl Pressure {
@@ -257,17 +291,67 @@ impl Pressure {
         Pressure { cpu: read_cpu_times() }
     }
 
-    /// CPU use since the previous check, and the memory available now.
-    pub fn constrained(&mut self) -> bool {
+    /// CPU use since the previous check, or else the memory available now,
+    /// if either leaves too little for an upload.
+    pub fn shortage(&mut self) -> Option<Shortage> {
         let cpu_times = read_cpu_times();
         let busy = self
             .cpu
             .zip(cpu_times)
             .and_then(|(before, now)| now.busy_share_since(&before));
         self.cpu = cpu_times;
-        let cpu = busy.is_some_and(|share| share >= UPLOAD_CPU_LIMIT);
-        let memory = available_memory().is_some_and(|available| available < UPLOAD_MEMORY_FLOOR);
-        cpu || memory
+        if let Some(share) = busy.filter(|&share| share >= UPLOAD_CPU_LIMIT) {
+            return Some(Shortage::Cpu(share));
+        }
+        available_memory()
+            .filter(|&available| available < UPLOAD_MEMORY_FLOOR)
+            .map(Shortage::Memory)
+    }
+}
+
+/// How often [`log_load`] logs, and how often it samples within that.
+const LOAD_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const LOAD_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Logs, every [`LOAD_LOG_INTERVAL`], the CPU's average and busiest second,
+/// the share of the time waiting on the disk, and the least memory
+/// available, so a tournament's logs show how much the Pi had to spare.
+pub async fn log_load() {
+    let mut ticks = tokio::time::interval(LOAD_SAMPLE_INTERVAL);
+    let mut start: Option<(tokio::time::Instant, CpuTimes)> = None;
+    let mut previous: Option<CpuTimes> = None;
+    let mut busiest: f64 = 0.0;
+    let mut least_memory = u64::MAX;
+    loop {
+        let tick = ticks.tick().await;
+        let Some(now) = read_cpu_times() else {
+            continue;
+        };
+        if let Some(share) = previous.and_then(|previous| now.busy_share_since(&previous)) {
+            busiest = busiest.max(share);
+        }
+        previous = Some(now);
+        if let Some(available) = available_memory() {
+            least_memory = least_memory.min(available);
+        }
+        let Some((started, first)) = start else {
+            start = Some((tick, now));
+            continue;
+        };
+        if tick - started < LOAD_LOG_INTERVAL {
+            continue;
+        }
+        tracing::info!(
+            "load: CPU {:.0}% on average, {:.0}% in the busiest second; waiting on the disk {:.1}% of the time; \
+             at least {} MiB of memory available",
+            now.busy_share_since(&first).unwrap_or(0.0) * 100.0,
+            busiest * 100.0,
+            now.iowait_share_since(&first).unwrap_or(0.0) * 100.0,
+            least_memory >> 20,
+        );
+        start = Some((tick, now));
+        busiest = 0.0;
+        least_memory = u64::MAX;
     }
 }
 
@@ -282,7 +366,8 @@ mod tests {
         )
         .unwrap();
         let after = parse_cpu_times("cpu  160 5 70 900 40 3 2 0 0 0\n").unwrap();
-        assert_eq!(before, CpuTimes { busy: 160, total: 980 });
+        assert_eq!(before, CpuTimes { busy: 160, iowait: 20, total: 980 });
+        assert_eq!(after.iowait_share_since(&before), Some(20.0 / 200.0));
         assert_eq!(after.busy_share_since(&before), Some(80.0 / 200.0));
         assert_eq!(before.busy_share_since(&before), None);
         assert_eq!(parse_cpu_times("intr 12345\n"), None);

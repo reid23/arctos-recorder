@@ -82,6 +82,14 @@ impl BaseStation {
         let (round_trip, offset) = best.expect("at least one sample");
         clock.set_offset(offset);
         tracing::debug!("clock offset {offset}µs (round trip {round_trip}µs)");
+        match clock.set_system_clock() {
+            Ok(Some(off)) => tracing::info!(
+                "set the system clock to the base station's; it was {:.1}s off",
+                off as f64 / 1e6
+            ),
+            Ok(None) => {}
+            Err(error) => tracing::warn!("setting the system clock: {error}"),
+        }
         Ok(())
     }
 

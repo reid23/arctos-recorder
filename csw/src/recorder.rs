@@ -11,6 +11,10 @@
 //! to; a segment is a stretch of it. A new match finalizes the one being
 //! recorded: footage the old points cover stays with that match, and the
 //! rest goes to the new one, which carries on in the same files.
+//!
+//! The files are written by a [`Writer`] thread, in order, so a disk that
+//! stalls for a moment holds up neither the frames waiting in memory nor the
+//! cameras: the frames it has yet to write take memory from the ones waiting.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -18,12 +22,12 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
-use crossbeam_channel::Receiver;
+use anyhow::{Result, anyhow, bail};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use protocol::{AUDIO_FILE, Directive, Margins, MatchManifest, Segment, Side, Span, Timestamp, rig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
@@ -92,7 +96,7 @@ impl Recorder {
         std::thread::Builder::new()
             .name("recorder".into())
             .spawn(move || {
-                let error = State::new(self).run(inputs).unwrap_err();
+                let error = State::new(self, Writer::spawn()).run(inputs).unwrap_err();
                 tracing::error!("recorder failed: {error:#}");
                 std::process::exit(1);
             })
@@ -134,8 +138,10 @@ struct State {
     frames: VecDeque<StereoFrame>,
     /// Bytes of JPEG in `frames`.
     memory_bytes: u64,
-    /// Most bytes of JPEG `frames` may hold, from the memory the Pi can spare.
+    /// Most bytes of JPEG `frames` and the writer's backlog may hold
+    /// together, from the memory the Pi can spare.
     memory_budget: u64,
+    writer: Writer,
     audio: VecDeque<AudioChunk>,
     session: Option<Session>,
     /// Newest confirmation applied to the open match. Frames at or after it
@@ -143,7 +149,6 @@ struct State {
     confirmed_at: Timestamp,
     /// Matches already finished. A later record of one of them is ignored.
     finished: BTreeSet<String>,
-    max_write_micros: u128,
 }
 
 /// What to do with a frame whose time is `t`.
@@ -177,18 +182,18 @@ fn jpeg_bytes(frame: &StereoFrame) -> u64 {
 }
 
 impl State {
-    fn new(config: Recorder) -> Self {
+    fn new(config: Recorder, writer: Writer) -> Self {
         State {
             config,
             pairer: Pairer::default(),
             frames: VecDeque::new(),
             memory_bytes: 0,
             memory_budget: u64::MAX,
+            writer,
             audio: VecDeque::new(),
             session: None,
             confirmed_at: Timestamp(0),
             finished: BTreeSet::new(),
-            max_write_micros: 0,
         }
     }
 
@@ -217,24 +222,26 @@ impl State {
                     queued_inputs = inputs.len(),
                     input_capacity = inputs.capacity().unwrap_or(0),
                     held_memory_bytes = self.memory_bytes,
+                    unwritten_bytes = self.writer.unwritten_bytes(),
                     memory_budget_bytes = self.memory_budget,
                     held_span_millis = self.held_span().as_millis(),
                     undecided_frames = self.session.as_ref().map_or(0, |session| session.undecided.len()),
-                    max_write_micros = self.max_write_micros,
+                    max_write_micros = self.writer.take_longest_micros(),
                     "recorder pressure"
                 );
-                self.max_write_micros = 0;
                 last_report = Instant::now();
             }
         }
         bail!("input channel closed")
     }
 
-    /// Lets the frames in memory take what the Pi can spare beyond
-    /// [`MEMORY_RESERVE`], and reports how far back they reach.
+    /// Lets the frames in memory and the writer's backlog take what the Pi
+    /// can spare beyond [`MEMORY_RESERVE`], and reports how far back the
+    /// frames reach.
     fn measure_memory(&mut self) {
         if let Some(available) = stats::available_memory() {
-            self.memory_budget = (self.memory_bytes + available).saturating_sub(MEMORY_RESERVE);
+            self.memory_budget =
+                (self.memory_bytes + self.writer.unwritten_bytes() + available).saturating_sub(MEMORY_RESERVE);
         }
         let open_match = self.session.as_ref().map(|session| OpenMatch {
             match_id: session.match_id.clone(),
@@ -324,13 +331,16 @@ impl State {
         let mut old = self.session.take().expect("a match is open");
         let undecided = std::mem::take(&mut old.undecided);
         let last = old.track.last.take();
-        let dir = self.config.root.join(&match_id);
-        fs::create_dir_all(&dir)?;
         if !undecided.is_empty() {
             old.track.flush()?;
-            for side in Side::BOTH {
-                fs::hard_link(old.dir.join(side.file_name()), dir.join(side.file_name()))?;
-            }
+            let (from, to) = (old.dir.clone(), self.config.root.join(&match_id));
+            self.writer.run(0, move || {
+                fs::create_dir_all(&to)?;
+                for side in Side::BOTH {
+                    fs::hard_link(from.join(side.file_name()), to.join(side.file_name()))?;
+                }
+                Ok(())
+            })?;
         }
         self.finish(old)?;
         self.start(match_id, play)?;
@@ -353,8 +363,10 @@ impl State {
         Ok(())
     }
 
+    /// Waits for the writer, since it reads back what was written.
     fn start(&mut self, match_id: String, play: Vec<Span>) -> Result<()> {
         tracing::info!("recording match {match_id}");
+        self.writer.sync();
         let dir = self.config.root.join(&match_id);
         fs::create_dir_all(&dir)?;
         let stored = match fs::read(dir.join(CLOSED_FILE)) {
@@ -370,7 +382,7 @@ impl State {
             play,
             audio: stored.audio || self.config.audio.load(Ordering::Relaxed),
             segments: stored.segments,
-            track: Track::open(&dir)?,
+            track: Track::open(&dir, self.writer.clone())?,
             dir,
             open: None,
             undecided: VecDeque::new(),
@@ -420,13 +432,14 @@ impl State {
             }
         }
         if session.segments.len() != before {
-            self.config.uploads.notify_one();
+            self.notify_uploads()?;
         }
         Ok(())
     }
 
     /// Decides what the latest confirmation reaches, then takes frames out of
-    /// memory once they are older than the buffer or don't fit in it.
+    /// memory once they are older than the buffer or don't fit in it beside
+    /// the writer's backlog. Waits while the backlog alone doesn't fit.
     fn release(&mut self) -> Result<()> {
         let Some(session) = &mut self.session else {
             return Ok(());
@@ -439,23 +452,34 @@ impl State {
         while let Some(oldest) = self.frames.front() {
             let newest = self.frames.back().expect("not empty").timestamp;
             let in_window = (newest.micros_since(oldest.timestamp) as i128) < buffer.as_micros() as i128;
-            if in_window && self.memory_bytes <= self.memory_budget {
+            if in_window && self.memory_bytes + self.writer.unwritten_bytes() <= self.memory_budget {
                 break;
             }
             let frame = self.frames.pop_front().expect("not empty");
             self.memory_bytes -= jpeg_bytes(&frame);
-            let started = Instant::now();
             match fate(frame.timestamp, &session.play, margins, confirmed_at) {
                 Fate::Keep => session.keep(frame, &mut self.audio)?,
                 Fate::Drop => session.close()?,
                 Fate::Wait => session.write_undecided(frame)?,
             }
-            self.max_write_micros = self.max_write_micros.max(started.elapsed().as_micros());
         }
         if session.segments.len() != before {
-            self.config.uploads.notify_one();
+            self.notify_uploads()?;
+        }
+        while self.writer.unwritten_bytes() > self.memory_budget {
+            self.writer.wait(MEMORY_INTERVAL);
+            self.measure_memory();
         }
         Ok(())
+    }
+
+    /// Wakes the uploads once what's been written so far is on disk.
+    fn notify_uploads(&self) -> Result<()> {
+        let uploads = self.config.uploads.clone();
+        self.writer.run(0, move || {
+            uploads.notify_one();
+            Ok(())
+        })
     }
 
     fn finish(&mut self, mut session: Session) -> Result<()> {
@@ -465,8 +489,8 @@ impl State {
         self.config.open_match.send_replace(None);
         if session.segments.is_empty() {
             tracing::info!("match {} had no recorded footage; discarding", session.match_id);
-            fs::remove_dir_all(&session.dir)?;
-            return Ok(());
+            let dir = session.dir;
+            return self.writer.run(0, move || Ok(fs::remove_dir_all(dir)?));
         }
         tracing::info!(
             "finished match {} with {} segments",
@@ -477,11 +501,15 @@ impl State {
             audio: session.audio,
             segments: session.segments,
         };
-        let temp = session.dir.join(format!("{MANIFEST_FILE}.tmp"));
-        fs::write(&temp, serde_json::to_vec(&stored)?)?;
-        fs::rename(&temp, session.dir.join(MANIFEST_FILE))?;
-        self.config.uploads.notify_one();
-        Ok(())
+        let bytes = serde_json::to_vec(&stored)?;
+        let dir = session.dir;
+        self.writer.run(0, move || {
+            let temp = dir.join(format!("{MANIFEST_FILE}.tmp"));
+            fs::write(&temp, bytes)?;
+            fs::rename(&temp, dir.join(MANIFEST_FILE))?;
+            Ok(())
+        })?;
+        self.notify_uploads()
     }
 }
 
@@ -502,8 +530,12 @@ struct Session {
 struct OpenSegment {
     segment: Segment,
     video: [Range<u64>; 2],
-    audio: Option<BufWriter<File>>,
+    audio: Option<AudioFile>,
 }
+
+/// A segment's audio file, which the writer opens, writes and closes.
+#[derive(Clone, Default)]
+struct AudioFile(Arc<Mutex<Option<BufWriter<File>>>>);
 
 struct Undecided {
     timestamp: Timestamp,
@@ -563,9 +595,15 @@ impl Session {
             None => {
                 let segment = Segment { start: timestamp, frames: 1 };
                 let audio = if self.audio {
+                    let file = AudioFile::default();
+                    let opened = file.clone();
                     let dir = self.dir.join(segment.dir_name());
-                    fs::create_dir_all(&dir)?;
-                    Some(BufWriter::new(File::create(dir.join(AUDIO_FILE))?))
+                    self.track.writer.run(0, move || {
+                        fs::create_dir_all(&dir)?;
+                        *opened.0.lock().unwrap() = Some(BufWriter::new(File::create(dir.join(AUDIO_FILE))?));
+                        Ok(())
+                    })?;
+                    Some(file)
                 } else {
                     None
                 };
@@ -582,6 +620,7 @@ impl Session {
     /// Consumes buffered audio up to `t`, writing whatever falls inside the
     /// open segment.
     fn write_audio_before(&mut self, t: Timestamp, audio: &mut VecDeque<AudioChunk>) -> Result<()> {
+        let mut bytes = Vec::new();
         while let Some(chunk) = audio.front_mut() {
             let n = samples_between(chunk.start, t).min(chunk.samples.len());
             if n == 0 {
@@ -593,14 +632,24 @@ impl Session {
             if chunk.samples.is_empty() {
                 audio.pop_front();
             }
-            if let Some(open) = &mut self.open
-                && let Some(writer) = &mut open.audio
+            if let Some(open) = &self.open
+                && open.audio.is_some()
             {
                 let skip = samples_between(start, open.segment.start).min(n);
                 for sample in &samples[skip..] {
-                    writer.write_all(&sample.to_le_bytes())?;
+                    bytes.extend_from_slice(&sample.to_le_bytes());
                 }
             }
+        }
+        if let Some(OpenSegment { audio: Some(file), .. }) = &self.open
+            && !bytes.is_empty()
+        {
+            let file = file.clone();
+            self.track.writer.run(bytes.len() as u64, move || {
+                let mut file = file.0.lock().unwrap();
+                file.as_mut().expect("opened before it is written").write_all(&bytes)?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -608,7 +657,12 @@ impl Session {
     fn close(&mut self) -> Result<()> {
         if let Some(open) = self.open.take() {
             if let Some(audio) = open.audio {
-                audio.into_inner()?;
+                self.track.writer.run(0, move || {
+                    if let Some(file) = audio.0.lock().unwrap().take() {
+                        file.into_inner()?;
+                    }
+                    Ok(())
+                })?;
             }
             // What closed.json lists has to be in the files, for uploads after
             // a crash.
@@ -627,10 +681,14 @@ impl Session {
             audio: self.audio,
             segments: self.segments.clone(),
         };
-        let temp = self.dir.join(format!("{CLOSED_FILE}.tmp"));
-        fs::write(&temp, serde_json::to_vec(&stored)?)?;
-        fs::rename(temp, self.dir.join(CLOSED_FILE))?;
-        Ok(())
+        let bytes = serde_json::to_vec(&stored)?;
+        let dir = self.dir.clone();
+        self.track.writer.run(0, move || {
+            let temp = dir.join(format!("{CLOSED_FILE}.tmp"));
+            fs::write(&temp, bytes)?;
+            fs::rename(temp, dir.join(CLOSED_FILE))?;
+            Ok(())
+        })
     }
 }
 
@@ -646,11 +704,13 @@ fn samples_duration(samples: usize) -> Duration {
 /// Each camera's footage of a match, in files frames are only appended to.
 /// A stretch that turns out to be outside every point is cut back out.
 struct Track {
-    /// Indexed by [`Side::index`].
-    files: [BufWriter<File>; 2],
+    /// Indexed by [`Side::index`]. Only the writer uses them.
+    files: Arc<Mutex<[BufWriter<File>; 2]>>,
+    /// What the files will be once the writer has caught up.
     lengths: [u64; 2],
     /// The frame appended last, which fills in frames missing before the next.
     last: Option<StereoFrame>,
+    writer: Writer,
 }
 
 /// Where an appended frame went in each file: from `start`, repeats of the
@@ -664,7 +724,7 @@ struct Written {
 }
 
 impl Track {
-    fn open(dir: &Path) -> Result<Track> {
+    fn open(dir: &Path, writer: Writer) -> Result<Track> {
         let open = |side: Side| -> Result<File> {
             Ok(OpenOptions::new()
                 .create(true)
@@ -674,9 +734,10 @@ impl Track {
         let files = [open(Side::Left)?, open(Side::Right)?];
         let lengths = [files[0].metadata()?.len(), files[1].metadata()?.len()];
         Ok(Track {
-            files: files.map(|file| BufWriter::with_capacity(1 << 20, file)),
+            files: Arc::new(Mutex::new(files.map(|file| BufWriter::with_capacity(1 << 20, file)))),
             lengths,
             last: None,
+            writer,
         })
     }
 
@@ -691,15 +752,15 @@ impl Track {
             _ => 0,
         };
         let start = self.lengths;
+        let mut jpegs = Vec::with_capacity(repeats as usize + 1);
         if repeats > 0 {
-            let jpegs = self.last.as_ref().expect("checked").jpegs.clone();
-            for _ in 0..repeats {
-                self.write(&jpegs)?;
-            }
+            let last = &self.last.as_ref().expect("checked").jpegs;
+            jpegs.extend(std::iter::repeat_n(last.clone(), repeats as usize));
         }
-        let frame_start = self.lengths;
-        self.write(&frame.jpegs)?;
+        jpegs.push(frame.jpegs.clone());
+        self.write(jpegs)?;
         let end = self.lengths;
+        let frame_start = Side::BOTH.map(|side| end[side.index()] - frame.jpegs[side.index()].len() as u64);
         self.last = Some(frame);
         Ok(Written {
             start,
@@ -709,49 +770,185 @@ impl Track {
         })
     }
 
-    fn write(&mut self, jpegs: &[Arc<[u8]>; 2]) -> Result<()> {
-        for side in Side::BOTH {
-            let jpeg = &jpegs[side.index()];
-            self.files[side.index()].write_all(jpeg)?;
-            self.lengths[side.index()] += jpeg.len() as u64;
+    /// Appends each of `frames`' JPEGs to its side's file.
+    fn write(&mut self, frames: Vec<[Arc<[u8]>; 2]>) -> Result<()> {
+        let mut bytes = 0;
+        for jpegs in &frames {
+            for side in Side::BOTH {
+                let length = jpegs[side.index()].len() as u64;
+                self.lengths[side.index()] += length;
+                bytes += length;
+            }
         }
-        Ok(())
+        let files = self.files.clone();
+        self.writer.run(bytes, move || {
+            let mut files = files.lock().unwrap();
+            for jpegs in &frames {
+                for side in Side::BOTH {
+                    files[side.index()].write_all(&jpegs[side.index()])?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn flush(&mut self) -> Result<()> {
-        for file in &mut self.files {
-            file.flush()?;
-        }
-        Ok(())
+        let files = self.files.clone();
+        self.writer.run(0, move || {
+            for file in files.lock().unwrap().iter_mut() {
+                file.flush()?;
+            }
+            Ok(())
+        })
     }
 
     /// Frees `ranges` of the files: the end of a file is cut off, and
     /// anything before it is punched out, keeping later bytes where they are.
     fn cut(&mut self, ranges: [Range<u64>; 2]) -> Result<()> {
-        self.flush()?;
+        let at_end = Side::BOTH.map(|side| ranges[side.index()].end == self.lengths[side.index()]);
         for side in Side::BOTH {
-            let range = &ranges[side.index()];
-            let file = self.files[side.index()].get_ref();
-            if range.end == self.lengths[side.index()] {
-                file.set_len(range.start)?;
-                self.lengths[side.index()] = range.start;
-            } else {
-                // SAFETY: fallocate only reads its arguments; the descriptor is
-                // open for as long as `file` is borrowed.
-                let result = unsafe {
-                    libc::fallocate(
-                        file.as_raw_fd(),
-                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                        range.start as libc::off_t,
-                        (range.end - range.start) as libc::off_t,
-                    )
-                };
-                if result != 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
+            if at_end[side.index()] {
+                self.lengths[side.index()] = ranges[side.index()].start;
             }
         }
-        Ok(())
+        let files = self.files.clone();
+        self.writer.run(0, move || {
+            let mut files = files.lock().unwrap();
+            for file in files.iter_mut() {
+                file.flush()?;
+            }
+            for side in Side::BOTH {
+                cut_file(files[side.index()].get_ref(), &ranges[side.index()], at_end[side.index()])?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Frees `range` of `file`: cuts it off if it's `at_end`, or else punches
+/// it out, keeping later bytes where they are.
+fn cut_file(file: &File, range: &Range<u64>, at_end: bool) -> Result<()> {
+    if at_end {
+        file.set_len(range.start)?;
+        return Ok(());
+    }
+    // SAFETY: fallocate only reads its arguments; the descriptor is open for
+    // as long as `file` is borrowed.
+    let result = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            range.start as libc::off_t,
+            (range.end - range.start) as libc::off_t,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Does the recorder's file work in order on a thread of its own, keeping
+/// count of the bytes it has yet to write.
+#[derive(Clone)]
+struct Writer {
+    /// None in tests, where the work is done at once.
+    jobs: Option<Sender<Job>>,
+    backlog: Arc<Backlog>,
+}
+
+struct Job {
+    bytes: u64,
+    work: Box<dyn FnOnce() -> Result<()> + Send>,
+}
+
+#[derive(Default)]
+struct Backlog {
+    unwritten: Mutex<Unwritten>,
+    progressed: Condvar,
+}
+
+#[derive(Default)]
+struct Unwritten {
+    jobs: usize,
+    bytes: u64,
+    /// The longest job since last taken.
+    longest_micros: u128,
+}
+
+impl Writer {
+    fn spawn() -> Writer {
+        let (jobs, received) = unbounded::<Job>();
+        let backlog = Arc::new(Backlog::default());
+        let done = backlog.clone();
+        std::thread::Builder::new()
+            .name("recorder-writer".into())
+            .spawn(move || {
+                for job in received {
+                    let started = Instant::now();
+                    if let Err(error) = (job.work)() {
+                        tracing::error!("recorder writer failed: {error:#}");
+                        std::process::exit(1);
+                    }
+                    let mut unwritten = done.unwritten.lock().unwrap();
+                    unwritten.jobs -= 1;
+                    unwritten.bytes -= job.bytes;
+                    unwritten.longest_micros = unwritten.longest_micros.max(started.elapsed().as_micros());
+                    done.progressed.notify_all();
+                }
+            })
+            .expect("spawn recorder writer thread");
+        Writer {
+            jobs: Some(jobs),
+            backlog,
+        }
+    }
+
+    #[cfg(test)]
+    fn inline() -> Writer {
+        Writer {
+            jobs: None,
+            backlog: Arc::default(),
+        }
+    }
+
+    /// Queues `work`, which writes `bytes` of frames or audio.
+    fn run(&self, bytes: u64, work: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+        let Some(jobs) = &self.jobs else {
+            return work();
+        };
+        {
+            let mut unwritten = self.backlog.unwritten.lock().unwrap();
+            unwritten.jobs += 1;
+            unwritten.bytes += bytes;
+        }
+        jobs.send(Job {
+            bytes,
+            work: Box::new(work),
+        })
+        .map_err(|_| anyhow!("recorder writer stopped"))
+    }
+
+    fn unwritten_bytes(&self) -> u64 {
+        self.backlog.unwritten.lock().unwrap().bytes
+    }
+
+    /// Waits until a job is done, or `timeout` passes.
+    fn wait(&self, timeout: Duration) {
+        let unwritten = self.backlog.unwritten.lock().unwrap();
+        let _ = self.backlog.progressed.wait_timeout(unwritten, timeout).unwrap();
+    }
+
+    /// Waits until every job queued is done.
+    fn sync(&self) {
+        let mut unwritten = self.backlog.unwritten.lock().unwrap();
+        while unwritten.jobs > 0 {
+            unwritten = self.backlog.progressed.wait(unwritten).unwrap();
+        }
+    }
+
+    fn take_longest_micros(&self) -> u128 {
+        std::mem::take(&mut self.backlog.unwritten.lock().unwrap().longest_micros)
     }
 }
 
@@ -816,15 +1013,18 @@ mod tests {
             after: Duration::ZERO,
         });
         let (_buffer, buffer) = watch::channel(buffer);
-        State::new(Recorder {
-            root: root.to_owned(),
-            audio: Arc::new(AtomicBool::new(false)),
-            recording: Arc::new(AtomicBool::new(false)),
-            uploads: Arc::new(Notify::new()),
-            margins,
-            buffer,
-            open_match: watch::channel(None).0,
-        })
+        State::new(
+            Recorder {
+                root: root.to_owned(),
+                audio: Arc::new(AtomicBool::new(false)),
+                recording: Arc::new(AtomicBool::new(false)),
+                uploads: Arc::new(Notify::new()),
+                margins,
+                buffer,
+                open_match: watch::channel(None).0,
+            },
+            Writer::inline(),
+        )
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -1080,6 +1280,30 @@ mod tests {
         assert_eq!(new.segments.len(), 1);
         assert_eq!(new.segments[0].segment.start, frame(6));
         assert_eq!(left(&root, "b", &new.segments[0]), left_bytes(6..10));
+        Ok(())
+    }
+
+    #[test]
+    fn the_writer_works_in_order_and_counts_what_it_has_yet_to_write() -> Result<()> {
+        let writer = Writer::spawn();
+        let (unblock, blocked) = crossbeam_channel::bounded::<()>(0);
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let first = done.clone();
+        writer.run(5, move || {
+            blocked.recv()?;
+            first.lock().unwrap().push(1);
+            Ok(())
+        })?;
+        let second = done.clone();
+        writer.run(3, move || {
+            second.lock().unwrap().push(2);
+            Ok(())
+        })?;
+        assert_eq!(writer.unwritten_bytes(), 8);
+        unblock.send(())?;
+        writer.sync();
+        assert_eq!(*done.lock().unwrap(), [1, 2]);
+        assert_eq!(writer.unwritten_bytes(), 0);
         Ok(())
     }
 

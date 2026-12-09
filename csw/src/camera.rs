@@ -19,7 +19,9 @@ use libcamera::camera::{ActiveCamera, CameraConfigurationStatus};
 use libcamera::camera_manager::CameraManager;
 use libcamera::color_space::ColorSpace;
 use libcamera::control::ControlList;
-use libcamera::controls::{AfMode, AfState, AfTrigger, FrameDurationLimits, LensPosition, SensorTimestamp};
+use libcamera::controls::{
+    AfMode, AfState, AfTrigger, ExposureTime, FrameDuration, FrameDurationLimits, LensPosition, SensorTimestamp,
+};
 use libcamera::formats;
 use libcamera::geometry::Size;
 use libcamera::request::{Request, RequestStatus, ReuseFlag};
@@ -158,7 +160,13 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
         match (event, &mut stopped) {
             (Event::Completed(side, request), None) => {
                 let sensor_nanos = *request.metadata().get::<SensorTimestamp>()?;
-                let dropped = stats[side.index()].record(side, sensor_nanos);
+                rigs[side.index()].queued -= 1;
+                let dropped = stats[side.index()].record(
+                    side,
+                    sensor_nanos,
+                    rigs[side.index()].queued,
+                    request.metadata(),
+                );
                 encoder.outputs.counters.count_capture(side, dropped);
                 if let Some(outcome) = focuser.observe(side, request.metadata()) {
                     encoder.outputs.autofocus.send_replace(Some(outcome));
@@ -190,7 +198,11 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                 }
             }
             (Event::Encoded(side, request), None) => rigs[side.index()].requeue(request)?,
-            (Event::Completed(side, request) | Event::Encoded(side, request), Some((returned, _))) => {
+            (Event::Completed(side, request), Some((returned, _))) => {
+                rigs[side.index()].queued -= 1;
+                returned[side.index()].push(request);
+            }
+            (Event::Encoded(side, request), Some((returned, _))) => {
                 returned[side.index()].push(request);
             }
         }
@@ -267,8 +279,9 @@ struct Stats {
 impl Stats {
     const INTERVAL_NANOS: i64 = 30_000_000_000;
 
-    /// Records a frame, returning how many were dropped since the last.
-    fn record(&mut self, side: Side, sensor_nanos: i64) -> u64 {
+    /// Records a frame, with the requests still queued with the camera,
+    /// returning how many were dropped since the last.
+    fn record(&mut self, side: Side, sensor_nanos: i64, queued: u32, metadata: &ControlList) -> u64 {
         let frame_nanos = rig::frame_micros() * 1000;
         let dropped = match self.first {
             None => {
@@ -287,8 +300,11 @@ impl Stats {
         if elapsed >= Self::INTERVAL_NANOS {
             let fps = f64::from(self.frames) * 1e9 / elapsed as f64;
             tracing::info!(
-                "{side:?} camera: {fps:.1} fps, {} frames dropped",
-                self.dropped
+                "{side:?} camera: {fps:.1} fps, {} frames dropped, {queued} requests queued, \
+                 frame duration {:?} us, exposure {:?} us",
+                self.dropped,
+                metadata.get::<FrameDuration>().ok().map(|duration| duration.0),
+                metadata.get::<ExposureTime>().ok().map(|exposure| exposure.0),
             );
             // Keeps `last`, so frames dropped between intervals still count.
             self.first = Some(sensor_nanos);
@@ -466,6 +482,8 @@ struct Rig<'d> {
     streams: Streams,
     /// Focus controls to send with the next request.
     lens_command: Option<LensCommand>,
+    /// The requests queued with the camera and not yet completed.
+    queued: u32,
 }
 
 impl<'d> Rig<'d> {
@@ -487,6 +505,7 @@ impl<'d> Rig<'d> {
             camera,
             streams,
             lens_command: None,
+            queued: 0,
         };
         let requests = rig.create_requests(heap)?;
         Ok((rig, requests))
@@ -525,6 +544,7 @@ impl<'d> Rig<'d> {
         self.camera.start(Some(&*controls))?;
         for request in requests {
             self.camera.queue_request(request).map_err(|(_, e)| e)?;
+            self.queued += 1;
         }
         Ok(())
     }
@@ -536,6 +556,7 @@ impl<'d> Rig<'d> {
             command.add_to(request.controls_mut())?;
         }
         self.camera.queue_request(request).map_err(|(_, e)| e)?;
+        self.queued += 1;
         Ok(())
     }
 }

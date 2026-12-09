@@ -165,6 +165,9 @@ pub struct Instructions {
     /// Frames no confirmation has reached by then are written, and cut out
     /// again if one puts them outside every point.
     pub buffer: Duration,
+    /// Megabits a second the camera's uploads may take, so that they leave
+    /// the live previews what they need. `None` for no limit.
+    pub upload_megabits: Option<u32>,
     /// How the rig is set up (a `bsw` `RigSetup`: its calibration, view,
     /// blend, and so on), for the camera to keep and send back in
     /// [`Registration::setup`] so that any base station stitches it the same

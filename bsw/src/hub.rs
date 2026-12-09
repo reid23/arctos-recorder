@@ -28,7 +28,8 @@ use crate::camera_port::CameraPort;
 use crate::jobs::{Job, Order};
 use crate::performance::{CameraUsage, FrameHistory, FrameLoss, Performance, PointDelays};
 use crate::settings::{RigSetup, Settings};
-use crate::{live, restream};
+use crate::upload_budget::{self, LiveTraffic};
+use crate::{live, network, restream};
 
 /// A camera is shown as offline when it hasn't polled in this long. Encoding
 /// a match can make a poll take a couple of seconds, so this waits out a few
@@ -185,6 +186,9 @@ pub struct CameraLink {
     pub audio: broadcast::Sender<Bytes>,
     pub last_audio: Mutex<Option<Instant>>,
     pub autofocus: watch::Sender<AutofocusState>,
+    /// What the live previews and audio take of the network, which the
+    /// camera's uploads leave them (see [`upload_budget`]).
+    pub live_traffic: LiveTraffic,
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +343,7 @@ impl Hub {
                     audio: broadcast::channel(AUDIO_BACKLOG).0,
                     last_audio: Mutex::new(None),
                     autofocus: watch::Sender::default(),
+                    live_traffic: LiveTraffic::default(),
                 });
                 live::spawn(self.clone(), camera.to_owned(), link.clone());
                 tokio::spawn(restream::run(self.clone(), camera.to_owned(), link.clone()));
@@ -507,6 +512,20 @@ impl Hub {
         } else {
             field_status.map_or(Timestamp(0), |status| status.confirmed_at)
         };
+        let others_live: Vec<f64> = self
+            .links
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name.as_str() != camera)
+            .filter_map(|(_, other)| other.live_traffic.megabits())
+            .collect();
+        let upload_megabits = upload_budget::megabits(
+            stats.link.and_then(|link| link.megabits),
+            link.live_traffic.megabits().unwrap_or(0.0),
+            self.camera_port.borrow().chosen.as_deref().and_then(network::link_megabits),
+            &others_live,
+        );
         Ok(Some(Instructions {
             directive,
             confirmed_at,
@@ -517,6 +536,7 @@ impl Hub {
             focus,
             margins: settings.recording.margins,
             buffer: settings.recording.buffer,
+            upload_megabits,
             setup: serde_json::to_value(setup)?,
         }))
     }

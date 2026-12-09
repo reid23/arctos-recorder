@@ -21,6 +21,7 @@ mod restream;
 mod server;
 mod settings;
 mod ui;
+mod upload_budget;
 
 use std::sync::Arc;
 
