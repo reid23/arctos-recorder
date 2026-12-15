@@ -154,12 +154,6 @@ pub fn Settings() -> Element {
         }
         fieldset {
             legend { "Resource Usage" }
-            WorkflowCheck {
-                label: "Live stream",
-                title: "Restream each camera's stitched view to the stream server set in its box",
-                checked: settings.workflow.live_stream,
-                onchange: toggle(Section::Workflow, |w, on| w.live_stream = on),
-            }
             match settings.stitching {
                 Stitching::Local => rsx! {
                     WorkflowCheck {
@@ -190,93 +184,91 @@ pub fn Settings() -> Element {
             }
             Apply { section: Section::Workflow, drafts }
         }
-        if settings.workflow.live_stream {
-            fieldset { class: "wide-labels",
-                legend { "Live Stream" }
-                NumberInput {
-                    label: "Width",
-                    title: "Of the stitched live previews and streams; their height follows from each camera's shape",
-                    min: f64::from(*LiveSettings::WIDTHS.start()),
-                    max: f64::from(*LiveSettings::WIDTHS.end()),
-                    step: 8.0,
-                    value: f64::from(settings.live.width),
-                    unit: "px",
-                    onchange: move |width: f64| {
-                        edit(drafts, settings_now, Section::Live, |s| s.live.width = (width / 8.0).round() as u32 * 8)
-                    },
-                }
-                match settings.stitching {
-                    Stitching::Cloud => rsx! {
-                        NumberInput {
-                            label: "Stream bitrate",
-                            title: "Of the restream the cloud server sends. Higher looks better and uses more of the server's connection",
-                            min: *LiveSettings::BITRATES.start(),
-                            max: *LiveSettings::BITRATES.end(),
-                            step: 0.5,
-                            value: settings.live.bitrate,
-                            unit: "Mbps",
-                            onchange: move |bitrate: f64| edit(drafts, settings_now, Section::Live, |s| s.live.bitrate = bitrate),
-                        }
-                        NumberInput {
-                            label: "Bitrate to cloud",
-                            title: "Of each camera's video sent to the cloud server for stitching. Higher looks better but needs a faster upload from here",
-                            min: *LiveSettings::BITRATES.start(),
-                            max: *LiveSettings::BITRATES.end(),
-                            step: 0.5,
-                            value: settings.live.forward_bitrate,
-                            unit: "Mbps",
-                            onchange: move |bitrate: f64| {
-                                edit(drafts, settings_now, Section::Live, |s| s.live.forward_bitrate = bitrate)
-                            },
-                        }
-                    },
-                    Stitching::Local => rsx! {
-                        NumberInput {
-                            label: "Bitrate",
-                            title: "Of the streams' video. Higher looks better but needs a faster upload",
-                            min: *LiveSettings::BITRATES.start(),
-                            max: *LiveSettings::BITRATES.end(),
-                            step: 0.5,
-                            value: settings.live.bitrate,
-                            unit: "Mbps",
-                            onchange: move |bitrate: f64| edit(drafts, settings_now, Section::Live, |s| s.live.bitrate = bitrate),
-                        }
-                    },
-                }
-                label { class: "row",
-                    title: "Of the previews the cameras send, which the streams are stitched from. Bigger looks sharper \
-                            but takes more of the cameras' CPU and of the network. A camera recording a match waits \
-                            for it to end before changing",
-                    span { class: "label", "Camera frames" }
-                    select {
-                        onchange: move |e: FormEvent| {
-                            if let Ok(index) = e.value().parse::<usize>() {
-                                edit(drafts, settings_now, Section::Live, |s| s.live.camera_size = rig::PREVIEW_SIZES[index]);
-                            }
+        fieldset { class: "wide-labels",
+            legend { "Live Stream" }
+            NumberInput {
+                label: "Width",
+                title: "Of the stitched live previews and streams; their height follows from each camera's shape",
+                min: f64::from(*LiveSettings::WIDTHS.start()),
+                max: f64::from(*LiveSettings::WIDTHS.end()),
+                step: 8.0,
+                value: f64::from(settings.live.width),
+                unit: "px",
+                onchange: move |width: f64| {
+                    edit(drafts, settings_now, Section::Live, |s| s.live.width = (width / 8.0).round() as u32 * 8)
+                },
+            }
+            match settings.stitching {
+                Stitching::Cloud => rsx! {
+                    NumberInput {
+                        label: "Stream bitrate",
+                        title: "Of the restream the cloud server sends. Higher looks better and uses more of the server's connection",
+                        min: *LiveSettings::BITRATES.start(),
+                        max: *LiveSettings::BITRATES.end(),
+                        step: 0.5,
+                        value: settings.live.bitrate,
+                        unit: "Mbps",
+                        onchange: move |bitrate: f64| edit(drafts, settings_now, Section::Live, |s| s.live.bitrate = bitrate),
+                    }
+                    NumberInput {
+                        label: "Bitrate to cloud",
+                        title: "Of each camera's video sent to the cloud server for stitching. Higher looks better but needs a faster upload from here",
+                        min: *LiveSettings::BITRATES.start(),
+                        max: *LiveSettings::BITRATES.end(),
+                        step: 0.5,
+                        value: settings.live.forward_bitrate,
+                        unit: "Mbps",
+                        onchange: move |bitrate: f64| {
+                            edit(drafts, settings_now, Section::Live, |s| s.live.forward_bitrate = bitrate)
                         },
-                        for (index, (width, height)) in rig::PREVIEW_SIZES.into_iter().enumerate() {
-                            option {
-                                value: "{index}",
-                                selected: (width, height) == settings.live.camera_size,
-                                "{width} by {height}"
-                            }
+                    }
+                },
+                Stitching::Local => rsx! {
+                    NumberInput {
+                        label: "Bitrate",
+                        title: "Of the streams' video. Higher looks better but needs a faster upload",
+                        min: *LiveSettings::BITRATES.start(),
+                        max: *LiveSettings::BITRATES.end(),
+                        step: 0.5,
+                        value: settings.live.bitrate,
+                        unit: "Mbps",
+                        onchange: move |bitrate: f64| edit(drafts, settings_now, Section::Live, |s| s.live.bitrate = bitrate),
+                    }
+                },
+            }
+            label { class: "row",
+                title: "Of the previews the cameras send, which the streams are stitched from. Bigger looks sharper \
+                        but takes more of the cameras' CPU and of the network. A camera recording a match waits \
+                        for it to end before changing",
+                span { class: "label", "Camera frames" }
+                select {
+                    onchange: move |e: FormEvent| {
+                        if let Ok(index) = e.value().parse::<usize>() {
+                            edit(drafts, settings_now, Section::Live, |s| s.live.camera_size = rig::PREVIEW_SIZES[index]);
+                        }
+                    },
+                    for (index, (width, height)) in rig::PREVIEW_SIZES.into_iter().enumerate() {
+                        option {
+                            value: "{index}",
+                            selected: (width, height) == settings.live.camera_size,
+                            "{width} by {height}"
                         }
                     }
                 }
-                NumberInput {
-                    label: "Camera JPEG quality",
-                    title: "How finely the cameras compress their previews, out of 100. Higher looks sharper but takes \
-                            more of the cameras' CPU and of the network",
-                    min: f64::from(*LiveSettings::CAMERA_QUALITIES.start()),
-                    max: f64::from(*LiveSettings::CAMERA_QUALITIES.end()),
-                    step: 1.0,
-                    value: f64::from(settings.live.camera_quality),
-                    onchange: move |quality: f64| {
-                        edit(drafts, settings_now, Section::Live, |s| s.live.camera_quality = quality.round() as u8)
-                    },
-                }
-                Apply { section: Section::Live, drafts }
             }
+            NumberInput {
+                label: "Camera JPEG quality",
+                title: "How finely the cameras compress their previews, out of 100. Higher looks sharper but takes \
+                        more of the cameras' CPU and of the network",
+                min: f64::from(*LiveSettings::CAMERA_QUALITIES.start()),
+                max: f64::from(*LiveSettings::CAMERA_QUALITIES.end()),
+                step: 1.0,
+                value: f64::from(settings.live.camera_quality),
+                onchange: move |quality: f64| {
+                    edit(drafts, settings_now, Section::Live, |s| s.live.camera_quality = quality.round() as u8)
+                },
+            }
+            Apply { section: Section::Live, drafts }
         }
         fieldset {
             legend { "Recordings" }

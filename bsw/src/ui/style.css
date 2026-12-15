@@ -480,6 +480,13 @@ progress::-webkit-progress-value {
   font-weight: bold;
 }
 
+.camera-footer .live-stream {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+
 .camera-footer .stream {
   display: flex;
   align-items: center;

@@ -294,18 +294,23 @@ stitched while another uploads, and stitching gives way to the live
 previews, so it slows down while they are being stitched. The recording
 is deleted from the base station only once the video is on Arctos. Each camera's
 stitched live preview can be restreamed to an RTMP server such as YouTube
-Live's: enter the server's URL and the stream key it gives you in the
-camera's box.
+Live's: tick Live stream in the camera's box and enter the server's URL
+and the stream key it gives you. Only a camera live streaming (or being
+calibrated) streams its previews and audio to the base station, leaving
+the network to the uploads; otherwise its box shows the last preview,
+and Request preview has it send a new one. Test mic has the camera send
+its audio for the test, and the mic box turns red while the camera can't
+capture the microphone.
+
+The Live Stream settings set the width of the stitched live previews and
+the streams' bitrate, and the size and JPEG quality of the previews the
+cameras send, which are stitched into them. Bigger, finer camera frames
+make sharper streams but take more of the cameras' CPU and of the
+network. A camera recording a match changes size once the match ends,
+and its previews pause for a moment while it does.
 
 Under Resource Usage in the Settings:
 
-- **Live stream** off stops all restreaming. While it is on, Live Stream
-  sets the width of the stitched live previews and the streams' bitrate,
-  and the size and JPEG quality of the previews the cameras send, which
-  are stitched into them. Bigger, finer camera frames make sharper streams
-  but take more of the cameras' CPU and of the network. A camera recording
-  a match changes size once the match ends, and its previews pause for a
-  moment while it does.
 - **Stitch later** keeps recordings on the base station until you stitch
   them (or send them to the cloud server) from the Jobs pane.
 - **Upload later** keeps stitched videos until you upload them from the

@@ -1,5 +1,5 @@
-//! Streams preview frames and microphone audio to the base station over a
-//! WebSocket.
+//! Streams the preview frames and microphone audio the base station wants
+//! to it over a WebSocket.
 
 use std::sync::Arc;
 use std::time::Duration;

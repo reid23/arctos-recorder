@@ -458,18 +458,14 @@ fn shown_from<'a>(
     camera_port: &Option<String>,
 ) -> Shown {
     let cloud = settings.stitching == Stitching::Cloud;
-    let streams = if settings.workflow.live_stream {
-        settings
-            .cameras
-            .keys()
-            .filter_map(|camera| {
-                let destination = settings.stream_destination(camera)?;
-                Some((camera.clone(), stream_name(&destination.server)))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let streams = settings
+        .cameras
+        .keys()
+        .filter_map(|camera| {
+            let destination = settings.stream_destination(camera)?;
+            Some((camera.clone(), stream_name(&destination.server)))
+        })
+        .collect();
     Shown {
         online: online.map(str::to_owned).collect(),
         cloud,

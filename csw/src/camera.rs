@@ -6,7 +6,8 @@
 //! JPEG is also sent live without another encode. While idle, each camera
 //! has a thread encoding every fourth preview frame. The right camera's
 //! frames sent live are the ones nearest in time to the left camera's, so the
-//! base station can pair them.
+//! base station can pair them. Previews are only sent while the base station
+//! streams them, or one pair when it asks.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -26,7 +27,7 @@ use libcamera::formats;
 use libcamera::geometry::Size;
 use libcamera::request::{Request, RequestStatus, ReuseFlag};
 use libcamera::stream::{Stream, StreamRole};
-use protocol::{AutofocusOutcome, Focus, PreviewFrame, Side, Timestamp, rig};
+use protocol::{AutofocusOutcome, Focus, LiveMedia, PreviewFrame, Side, Timestamp, rig};
 use tokio::sync::watch;
 use turbojpeg::{Compressor, Subsamp, YuvPlanesImage};
 
@@ -42,6 +43,10 @@ const RECORD_ENCODERS: usize = 4;
 /// How long autofocusing may take before the cameras still scanning count
 /// as having found nothing to focus on.
 const AUTOFOCUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Frames between noticing a preview request and the earliest frame
+/// answering it, so that neither camera's frame of that moment has been
+/// passed over yet.
+const REQUEST_LEAD_FRAMES: i64 = 2;
 
 pub struct Outputs {
     /// Whether full-resolution frames are wanted (only while a match is on).
@@ -52,6 +57,8 @@ pub struct Outputs {
     /// it waits until nothing is being recorded.
     pub preview_size: watch::Receiver<(u32, u32)>,
     pub preview_quality: Arc<AtomicU8>,
+    /// Which previews the base station wants.
+    pub live: watch::Receiver<LiveMedia>,
     /// Where the lenses should be focused; `None` until the base station
     /// says.
     pub focus: watch::Receiver<Option<Focus>>,
@@ -149,6 +156,7 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
 
     let mut stats = [Stats::default(), Stats::default()];
     let mut picker = PreviewPicker::default();
+    let mut requested = RequestedPreview::default();
     let mut focuser = Focuser::default();
     // Preview sizes the cameras couldn't be set up for, which aren't tried
     // again.
@@ -178,8 +186,12 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                 } else {
                     rig::IDLE_PREVIEW_DECIMATION
                 };
-                let preview = complete
-                    && picker.picks(side, request.sequence(), sensor_nanos, preview_decimation);
+                let pick = complete
+                    .then(|| picker.pick(side, request.sequence(), sensor_nanos, preview_decimation))
+                    .flatten();
+                let live = *encoder.outputs.live.borrow();
+                let answers_request = requested.answers(live.preview_requests, side, sensor_nanos, pick);
+                let preview = pick.is_some() && (live.previews || answers_request);
                 let job = Job {
                     side,
                     streams: rigs[side.index()].streams,
@@ -325,25 +337,78 @@ struct PreviewPicker {
 }
 
 impl PreviewPicker {
-    fn picks(&mut self, side: Side, sequence: u32, sensor_nanos: i64, decimation: u32) -> bool {
+    /// When the left camera's pick this frame is or goes with was taken, if
+    /// the frame is picked.
+    fn pick(&mut self, side: Side, sequence: u32, sensor_nanos: i64, decimation: u32) -> Option<i64> {
         match side {
             Side::Left => {
                 let picked = sequence.is_multiple_of(decimation);
                 if picked {
                     self.left_nanos = Some(sensor_nanos);
                 }
-                picked
+                picked.then_some(sensor_nanos)
             }
             Side::Right => {
-                let Some(left_nanos) = self.left_nanos else {
-                    return false;
-                };
+                let left_nanos = self.left_nanos?;
                 let frame_nanos = rig::frame_micros() * 1000;
                 let interval_nanos = frame_nanos * i64::from(decimation);
                 let offset = (sensor_nanos - left_nanos).rem_euclid(interval_nanos);
-                offset.min(interval_nanos - offset) < frame_nanos / 2
+                if offset < frame_nanos / 2 {
+                    Some(sensor_nanos - offset)
+                } else if interval_nanos - offset < frame_nanos / 2 {
+                    Some(sensor_nanos + interval_nanos - offset)
+                } else {
+                    None
+                }
             }
         }
+    }
+}
+
+/// Answers the base station's requests for a pair of previews while it
+/// isn't streaming them: with the first pick from a little after the
+/// request that both cameras' frames make it for, whichever comes first.
+#[derive(Default)]
+struct RequestedPreview {
+    /// The request last seen; `None` before the first, which is answered
+    /// too, so the base station has a preview from the start.
+    seen: Option<u32>,
+    /// Picks from this sensor time on answer the last request.
+    from: i64,
+    /// The left camera's pick answering it, and which cameras' frames have
+    /// been sent for it, by [`Side::index`].
+    answer: Option<(i64, [bool; 2])>,
+}
+
+impl RequestedPreview {
+    /// Whether `side`'s frame at `sensor_nanos`, picked as going with the
+    /// left camera's pick at `pick`, answers a request.
+    fn answers(&mut self, request: u32, side: Side, sensor_nanos: i64, pick: Option<i64>) -> bool {
+        let frame_nanos = rig::frame_micros() * 1000;
+        if self.seen != Some(request) {
+            self.seen = Some(request);
+            self.from = sensor_nanos + REQUEST_LEAD_FRAMES * frame_nanos;
+            self.answer = None;
+        }
+        let Some(pick) = pick.filter(|pick| *pick >= self.from) else {
+            return false;
+        };
+        let mut sent = [false; 2];
+        if let Some((answer, answer_sent)) = self.answer {
+            if (pick - answer).abs() < frame_nanos / 2 {
+                if answer_sent[side.index()] {
+                    return false;
+                }
+                sent = answer_sent;
+            } else if pick < answer || answer_sent == [true; 2] {
+                return false;
+            }
+            // Otherwise the other camera's frame for the answer was lost,
+            // so this pick answers instead.
+        }
+        sent[side.index()] = true;
+        self.answer = Some((pick, sent));
+        true
     }
 }
 
@@ -728,12 +793,12 @@ mod tests {
             let mut right_picks = Vec::new();
             for frame in 0..200_i64 {
                 let left_nanos = frame * frame_nanos;
-                if picker.picks(Side::Left, frame as u32, left_nanos, rig::IDLE_PREVIEW_DECIMATION) {
+                if picker.pick(Side::Left, frame as u32, left_nanos, rig::IDLE_PREVIEW_DECIMATION).is_some() {
                     left_picks.push(left_nanos);
                 }
                 let right_nanos = left_nanos + right_phase_nanos;
                 let right_sequence = (frame + right_sequence_offset) as u32;
-                if picker.picks(Side::Right, right_sequence, right_nanos, rig::IDLE_PREVIEW_DECIMATION) {
+                if picker.pick(Side::Right, right_sequence, right_nanos, rig::IDLE_PREVIEW_DECIMATION).is_some() {
                     right_picks.push(right_nanos);
                 }
             }
@@ -741,6 +806,60 @@ mod tests {
             assert_eq!(right_picks.len(), 50);
             for (left, right) in left_picks.iter().zip(&right_picks) {
                 assert!((right - left).abs() < frame_nanos / 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_is_answered_with_one_pair_whichever_side_comes_first() {
+        let frame_nanos = rig::frame_micros() * 1000;
+        for (right_phase_nanos, right_first, dropped) in [
+            (3_000_000, false, None),
+            (-3_000_000, true, None),
+            (8_000_000, true, None),
+            (-8_000_000, false, None),
+            (3_000_000, false, Some(Side::Left)),
+            (-3_000_000, true, Some(Side::Right)),
+            (3_000_000, true, Some(Side::Left)),
+        ] {
+            let mut picker = PreviewPicker::default();
+            let mut requested = RequestedPreview::default();
+            let mut sent = Vec::new();
+            let mut dropped_once = dropped;
+            for frame in 0..200_i64 {
+                // The first request is answered as the camera starts; the
+                // second comes at frame 100.
+                let request = u32::from(frame >= 100);
+                // Sensor timestamps jitter a little.
+                let jitter = (frame * 7_919 % 13) * 1_000;
+                let left_nanos = frame * frame_nanos + jitter;
+                let right_nanos = frame * frame_nanos + right_phase_nanos - jitter;
+                let mut frames = [(Side::Left, left_nanos), (Side::Right, right_nanos)];
+                if right_first {
+                    frames.reverse();
+                }
+                for (side, nanos) in frames {
+                    let pick = picker.pick(side, frame as u32, nanos, rig::IDLE_PREVIEW_DECIMATION);
+                    if pick.is_some() && frame >= 100 && dropped_once == Some(side) {
+                        dropped_once = None;
+                        continue;
+                    }
+                    if requested.answers(request, side, nanos, pick) {
+                        sent.push((frame, side, nanos));
+                    }
+                }
+            }
+            let case = format!("phase {right_phase_nanos}, right first {right_first}, dropped {dropped:?}: {sent:?}");
+            let before: Vec<_> = sent.iter().filter(|(frame, ..)| *frame < 100).collect();
+            let after: Vec<_> = sent.iter().filter(|(frame, ..)| *frame >= 100).collect();
+            for answer in [before, after] {
+                let left: Vec<_> = answer.iter().filter(|(_, side, _)| *side == Side::Left).collect();
+                let right: Vec<_> = answer.iter().filter(|(_, side, _)| *side == Side::Right).collect();
+                // A frame whose partner was lost goes unanswered; one more
+                // pair follows.
+                assert!(!left.is_empty() && !right.is_empty() && answer.len() <= 3, "{case}");
+                let (last_left, last_right) = (left.last().unwrap().2, right.last().unwrap().2);
+                assert!((last_left - last_right).abs() < frame_nanos / 2, "{case}");
             }
         }
     }

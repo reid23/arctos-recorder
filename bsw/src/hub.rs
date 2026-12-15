@@ -15,7 +15,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use protocol::{
     AudioDevice, AutofocusOutcome, CameraStats, DEFAULT_PREVIEW_QUALITY, Directive, Focus,
-    Instructions, MatchManifest, Side, Timestamp, rig,
+    Instructions, LiveMedia, MatchManifest, Side, Timestamp, rig,
 };
 use stitching::JobStatus;
 use stitching::browser::Chromium;
@@ -61,6 +61,12 @@ pub struct Hub {
     /// Cameras being calibrated, whose previews are stitched here even when
     /// stitching in the cloud.
     pub calibrating: watch::Sender<BTreeSet<String>>,
+    /// Cameras whose microphones are being tested, which stream their audio
+    /// meanwhile.
+    pub mic_tests: watch::Sender<BTreeSet<String>>,
+    /// How many times each camera has been asked for a preview (see
+    /// [`LiveMedia::preview_requests`]).
+    preview_requests: watch::Sender<HashMap<String, u32>>,
     pub performance: watch::Sender<Performance>,
     pub network: Arc<crate::network::Network>,
     pub network_usage: watch::Sender<crate::network::Usage>,
@@ -90,9 +96,32 @@ pub struct Hub {
     /// The match the operator stopped on each camera, which it isn't told
     /// to record again until it records another.
     stopped: watch::Sender<HashMap<String, String>>,
-    /// The directive each camera was last given.
-    told: Mutex<HashMap<String, Directive>>,
+    /// The directive and live media each camera was last given.
+    told: Mutex<HashMap<String, (Directive, LiveMedia)>>,
     job_queue: mpsc::UnboundedSender<Order>,
+}
+
+/// See [`Hub::instruction_changes`].
+pub struct InstructionChanges {
+    settings: watch::Receiver<Settings>,
+    fields: watch::Receiver<BTreeMap<String, FieldStatus>>,
+    stopped: watch::Receiver<HashMap<String, String>>,
+    calibrating: watch::Receiver<BTreeSet<String>>,
+    mic_tests: watch::Receiver<BTreeSet<String>>,
+    preview_requests: watch::Receiver<HashMap<String, u32>>,
+}
+
+impl InstructionChanges {
+    pub async fn changed(&mut self) {
+        tokio::select! {
+            _ = self.settings.changed() => {}
+            _ = self.fields.changed() => {}
+            _ = self.stopped.changed() => {}
+            _ = self.calibrating.changed() => {}
+            _ = self.mic_tests.changed() => {}
+            _ = self.preview_requests.changed() => {}
+        }
+    }
 }
 
 /// How much of a recording has arrived.
@@ -153,8 +182,8 @@ pub struct CameraStatus {
     pub software_id: Option<String>,
     /// Whether it has polled for its instructions recently.
     pub online: bool,
-    /// Whether its microphone's audio is arriving.
-    pub hearing_audio: bool,
+    /// Whether it is capturing its microphone, as it last said.
+    pub capturing_audio: bool,
     pub audio_devices: Vec<AudioDevice>,
 }
 
@@ -184,7 +213,6 @@ pub struct CameraLink {
     pub panorama: watch::Sender<Option<Bytes>>,
     /// The microphone's audio as it arrives, as in [`protocol::AUDIO_FILE`].
     pub audio: broadcast::Sender<Bytes>,
-    pub last_audio: Mutex<Option<Instant>>,
     pub autofocus: watch::Sender<AutofocusState>,
     /// What the live previews and audio take of the network, which the
     /// camera's uploads leave them (see [`upload_budget`]).
@@ -265,6 +293,8 @@ impl Hub {
             fields: watch::Sender::default(),
             jobs: watch::Sender::default(),
             calibrating: watch::Sender::default(),
+            mic_tests: watch::Sender::default(),
+            preview_requests: watch::Sender::default(),
             performance: watch::Sender::default(),
             network: Arc::default(),
             network_usage: watch::Sender::new(crate::network::Usage::measuring()),
@@ -341,7 +371,6 @@ impl Hub {
                     .0,
                     panorama: watch::Sender::new(None),
                     audio: broadcast::channel(AUDIO_BACKLOG).0,
-                    last_audio: Mutex::new(None),
                     autofocus: watch::Sender::default(),
                     live_traffic: LiveTraffic::default(),
                 });
@@ -361,18 +390,20 @@ impl Hub {
             .unwrap()
             .insert(camera.to_owned(), Instant::now());
         self.cameras.send_modify(|cameras| {
-            let hearing_audio = cameras.get(camera).is_some_and(|c| c.hearing_audio);
+            let capturing_audio = cameras.get(camera).is_some_and(|c| c.capturing_audio);
             cameras.insert(
                 camera.to_owned(),
                 CameraStatus {
                     address,
                     software_id,
                     online: true,
-                    hearing_audio,
+                    capturing_audio,
                     audio_devices,
                 },
             );
         });
+        // For a fresh preview of a camera that may have moved.
+        self.request_preview(camera);
         tracing::info!("camera {camera} registered from {address}");
     }
 
@@ -393,17 +424,10 @@ impl Hub {
         loop {
             ticker.tick().await;
             let last_seen = self.last_seen.lock().unwrap().clone();
-            let links = self.links.lock().unwrap().clone();
             self.cameras.send_if_modified(|cameras| {
                 let mut changed = false;
                 for (camera, status) in cameras.iter_mut() {
                     let online = last_seen[camera].elapsed() < ONLINE_TIMEOUT;
-                    let hearing_audio = links.get(camera).is_some_and(|link| {
-                        link.last_audio
-                            .lock()
-                            .unwrap()
-                            .is_some_and(|last| last.elapsed() < ONLINE_TIMEOUT)
-                    });
                     if status.online != online {
                         if online {
                             tracing::info!("camera {camera} is online");
@@ -411,16 +435,8 @@ impl Hub {
                             tracing::warn!("camera {camera} has gone quiet; it last polled {:.0} s ago", last_seen[camera].elapsed().as_secs_f64());
                         }
                     }
-                    if status.hearing_audio != hearing_audio {
-                        if hearing_audio {
-                            tracing::info!("hearing camera {camera}'s microphone");
-                        } else {
-                            tracing::warn!("camera {camera}'s microphone has gone quiet");
-                        }
-                    }
-                    changed |= status.online != online || status.hearing_audio != hearing_audio;
+                    changed |= status.online != online;
                     status.online = online;
-                    status.hearing_audio = hearing_audio;
                 }
                 changed
             });
@@ -446,6 +462,21 @@ impl Hub {
             return Ok(None);
         };
         self.last_seen.lock().unwrap().insert(camera.to_owned(), now);
+        self.cameras.send_if_modified(|cameras| {
+            let Some(status) = cameras.get_mut(camera) else {
+                return false;
+            };
+            if status.capturing_audio == stats.capturing_audio {
+                return false;
+            }
+            if stats.capturing_audio {
+                tracing::info!("{camera} is capturing its microphone");
+            } else {
+                tracing::warn!("{camera} isn't capturing its microphone");
+            }
+            status.capturing_audio = stats.capturing_audio;
+            true
+        });
         if let Some(link) = stats.link {
             self.network.note_link(camera, link);
         }
@@ -489,7 +520,8 @@ impl Hub {
             field_status.map_or(Directive::Idle, |status| status.directive.clone()),
             stats.recording.as_deref(),
         );
-        self.told.lock().unwrap().insert(camera.to_owned(), directive.clone());
+        let live = self.live_media(camera, &settings);
+        self.told.lock().unwrap().insert(camera.to_owned(), (directive.clone(), live));
         self.log_camera_changes(camera, &directive, stats, &losses);
         let point_delay = {
             let mut point_delays = self.point_delays.lock().unwrap();
@@ -537,6 +569,7 @@ impl Hub {
             margins: settings.recording.margins,
             buffer: settings.recording.buffer,
             upload_megabits,
+            live,
             setup: serde_json::to_value(setup)?,
         }))
     }
@@ -644,13 +677,40 @@ impl Hub {
                 .map_or(Directive::Idle, |status| status.directive.clone())
         };
         let directive = self.stopped_directive(camera, field_directive, recording);
-        self.told.lock().unwrap().get(camera) != Some(&directive)
+        let live = self.live_media(camera, &self.settings.borrow());
+        self.told.lock().unwrap().get(camera) != Some(&(directive, live))
     }
 
-    /// Changes that can give a camera a new directive: to the settings, the
-    /// fields, and the matches the operator stopped.
-    pub fn directive_changes(&self) -> (watch::Receiver<Settings>, watch::Receiver<BTreeMap<String, FieldStatus>>, watch::Receiver<HashMap<String, String>>) {
-        (self.settings.subscribe(), self.fields.subscribe(), self.stopped.subscribe())
+    /// What `camera` should stream: everything while it live streams,
+    /// previews while it is calibrated, audio while its microphone is
+    /// tested, and otherwise only the previews asked for.
+    fn live_media(&self, camera: &str, settings: &Settings) -> LiveMedia {
+        let streaming = settings.stream_destination(camera).is_some();
+        LiveMedia {
+            previews: streaming || self.calibrating.borrow().contains(camera),
+            preview_requests: self.preview_requests.borrow().get(camera).copied().unwrap_or_default(),
+            audio: streaming || self.mic_tests.borrow().contains(camera),
+        }
+    }
+
+    /// Has `camera` send a preview, if it isn't streaming them.
+    pub fn request_preview(&self, camera: &str) {
+        self.preview_requests.send_modify(|requests| {
+            let count = requests.entry(camera.to_owned()).or_default();
+            *count = count.wrapping_add(1);
+        });
+    }
+
+    /// Changes that can give a camera new instructions to wait for.
+    pub fn instruction_changes(&self) -> InstructionChanges {
+        InstructionChanges {
+            settings: self.settings.subscribe(),
+            fields: self.fields.subscribe(),
+            stopped: self.stopped.subscribe(),
+            calibrating: self.calibrating.subscribe(),
+            mic_tests: self.mic_tests.subscribe(),
+            preview_requests: self.preview_requests.subscribe(),
+        }
     }
 
     /// Stops `camera` recording `match_id` on its next poll, keeping the
@@ -892,6 +952,7 @@ mod tests {
             buffer: None,
             recording: None,
             link: None,
+            capturing_audio: true,
         };
         let given = || {
             let instructions = hub.instructions("ar-1", &stats).unwrap().unwrap();
@@ -962,6 +1023,7 @@ mod tests {
             buffer: None,
             recording: Some("old".to_owned()),
             link: None,
+            capturing_audio: true,
         };
         assert!(hub.has_news_for("ar-1", Some("old")), "it hasn't been told anything");
         hub.instructions("ar-1", &stats).unwrap().unwrap();
@@ -971,6 +1033,61 @@ mod tests {
         let instructions = hub.instructions("ar-1", &stats).unwrap().unwrap();
         assert_eq!(instructions.directive, Directive::Stop { match_id: "old".to_owned() });
         assert!(!hub.has_news_for("ar-1", Some("old")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_camera_streams_only_what_is_in_use() {
+        let root = std::env::temp_dir().join(format!("bsw-hub-live-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::new(root.clone(), root.join("recordings")).unwrap();
+        let arctos = Arctos::from_env().unwrap();
+        let account = Account::load(arctos.clone(), paths.account()).unwrap();
+        let (job_queue, _jobs) = mpsc::unbounded_channel();
+        let hub = Arc::new(Hub::new(paths, arctos, account, Settings::default(), job_queue));
+        let calibration = Calibration::nominal([Orientation::default(); 2]);
+        hub.register("ar-1", IpAddr::from([10, 42, 0, 2]), None, calibration, None, Vec::new());
+        let stats = CameraStats {
+            cpu: None,
+            memory: None,
+            disk: None,
+            temperature: None,
+            frames: Default::default(),
+            autofocus: None,
+            buffer: None,
+            recording: None,
+            link: None,
+            capturing_audio: true,
+        };
+        let live = || hub.instructions("ar-1", &stats).unwrap().unwrap().live;
+        let idle = live();
+        assert!(!idle.previews && !idle.audio);
+
+        hub.request_preview("ar-1");
+        assert!(hub.has_news_for("ar-1", None));
+        assert_ne!(live().preview_requests, idle.preview_requests);
+
+        hub.calibrating.send_modify(|cameras| {
+            cameras.insert("ar-1".to_owned());
+        });
+        assert!(hub.has_news_for("ar-1", None));
+        assert!(live().previews);
+        hub.calibrating.send_modify(BTreeSet::clear);
+
+        hub.mic_tests.send_modify(|cameras| {
+            cameras.insert("ar-1".to_owned());
+        });
+        let testing = live();
+        assert!(testing.audio && !testing.previews);
+        hub.mic_tests.send_modify(BTreeSet::clear);
+
+        hub.update_settings(|settings| {
+            let camera = settings.cameras.entry("ar-1".to_owned()).or_default();
+            camera.live_stream = true;
+            camera.stream_url = Some("rtmp://example.org/live".to_owned());
+        });
+        let streaming = live();
+        assert!(streaming.previews && streaming.audio);
         let _ = std::fs::remove_dir_all(&root);
     }
 

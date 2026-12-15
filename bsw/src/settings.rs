@@ -61,25 +61,13 @@ pub struct CloudSettings {
 }
 
 /// When recordings are processed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workflow {
-    /// Restream the cameras' live previews to their stream URLs.
-    pub live_stream: bool,
     /// Keep recordings to be stitched when the user says so.
     pub stitch_later: bool,
     /// Keep stitched videos to be uploaded when the user says so.
     pub upload_later: bool,
-}
-
-impl Default for Workflow {
-    fn default() -> Self {
-        Workflow {
-            live_stream: true,
-            stitch_later: false,
-            upload_later: false,
-        }
-    }
 }
 
 /// How every camera's live preview is stitched and restreamed.
@@ -222,6 +210,9 @@ impl Default for Panes {
 pub struct CameraSettings {
     /// Name of the Arctos field this camera records.
     pub field: Option<String>,
+    /// Restream the camera's stitched live preview to its stream URL. Only
+    /// then, or while calibrating, does the camera stream its previews.
+    pub live_stream: bool,
     /// URL of the RTMP server to restream the stitched live preview to.
     pub stream_url: Option<String>,
     /// The key the RTMP server gave for the stream, which ends its URL.
@@ -361,10 +352,7 @@ impl Settings {
 
     /// Where to restream a camera's live preview, if anywhere.
     pub fn stream_destination(&self, camera: &str) -> Option<Destination> {
-        if !self.workflow.live_stream {
-            return None;
-        }
-        let camera = self.cameras.get(camera)?;
+        let camera = self.cameras.get(camera).filter(|camera| camera.live_stream)?;
         Some(Destination {
             server: camera.stream_url.clone().filter(|url| !url.is_empty())?,
             key: camera.stream_key.clone().unwrap_or_default(),

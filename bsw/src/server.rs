@@ -35,8 +35,8 @@ use crate::settings::RigSetup;
 
 type ApiResult<T> = Result<T, (StatusCode, String)>;
 
-/// How long a camera's previews may arrive without pairing before it is
-/// reported: nothing can be stitched or streamed until they pair.
+/// How long a camera's previews may keep arriving without pairing before
+/// it is reported: nothing can be stitched or streamed until they pair.
 const UNPAIRED_WARNING: Duration = Duration::from_secs(5);
 
 pub async fn serve(hub: Arc<Hub>) -> Result<()> {
@@ -124,12 +124,10 @@ async fn instructions(
     }
     if query.wait {
         let deadline = tokio::time::Instant::now() + api::INSTRUCTIONS_WAIT;
-        let (mut settings, mut fields, mut stopped) = hub.directive_changes();
+        let mut changes = hub.instruction_changes();
         while !hub.has_news_for(&camera, stats.recording.as_deref()) {
             tokio::select! {
-                _ = settings.changed() => {}
-                _ = fields.changed() => {}
-                _ = stopped.changed() => {}
+                () = changes.changed() => {}
                 () = tokio::time::sleep_until(deadline) => break,
             }
         }
@@ -152,7 +150,9 @@ async fn preview(
     let link = hub.link(&camera).ok_or(StatusCode::NOT_FOUND)?;
     Ok(upgrade.on_upgrade(move |mut socket| async move {
         let mut pairer = PreviewPairer::default();
-        let mut last_paired = Instant::now();
+        // When the first preview since the last pair arrived. Cameras only
+        // send previews now and then while not streaming them.
+        let mut unpaired_since: Option<Instant> = None;
         let mut unpaired_reported = false;
         while let Some(Ok(message)) = socket.recv().await {
             let Message::Binary(message) = message else {
@@ -174,12 +174,14 @@ async fn preview(
                     link.previews[side.index()].send_replace(Some(jpeg.clone()));
                     let pairs = pairer.push(side, frame_timestamp, jpeg);
                     if !pairs.is_empty() {
-                        last_paired = Instant::now();
+                        unpaired_since = None;
                         if unpaired_reported {
                             tracing::info!("{camera}'s previews pair up again");
                             unpaired_reported = false;
                         }
-                    } else if !unpaired_reported && last_paired.elapsed() >= UNPAIRED_WARNING {
+                    } else if !unpaired_reported
+                        && unpaired_since.get_or_insert_with(Instant::now).elapsed() >= UNPAIRED_WARNING
+                    {
                         tracing::warn!(
                             "{camera}'s left and right previews haven't been taken together for {}s, so there is nothing to stitch or stream",
                             UNPAIRED_WARNING.as_secs()
@@ -191,7 +193,6 @@ async fn preview(
                     }
                 }
                 Some(PreviewMessage::Audio(pcm)) => {
-                    *link.last_audio.lock().unwrap() = Some(Instant::now());
                     let _ = link.audio.send(pcm);
                 }
                 None => {}

@@ -168,11 +168,26 @@ pub struct Instructions {
     /// Megabits a second the camera's uploads may take, so that they leave
     /// the live previews what they need. `None` for no limit.
     pub upload_megabits: Option<u32>,
+    pub live: LiveMedia,
     /// How the rig is set up (a `bsw` `RigSetup`: its calibration, view,
     /// blend, and so on), for the camera to keep and send back in
     /// [`Registration::setup`] so that any base station stitches it the same
     /// way. Opaque to the camera.
     pub setup: serde_json::Value,
+}
+
+/// What a camera streams to the base station as it happens. Previews and
+/// audio take much of the network, so the camera only streams what is in use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveMedia {
+    /// Stream previews, as for a live stream or calibrating.
+    pub previews: bool,
+    /// While not streaming previews, the camera sends one pair of them each
+    /// time this changes, and once when it starts.
+    pub preview_requests: u32,
+    /// Stream the microphone's audio, as for a live stream or testing the
+    /// microphone.
+    pub audio: bool,
 }
 
 /// How much footage a camera keeps around each point.
@@ -224,6 +239,9 @@ pub struct CameraStats {
     /// The link the camera reaches the base station on, if it could be read.
     #[serde(default)]
     pub link: Option<Link>,
+    /// Whether the microphone is being captured.
+    #[serde(default)]
+    pub capturing_audio: bool,
 }
 
 /// Bytes on a network link since the machine booted, and how fast it is.
@@ -529,6 +547,7 @@ eth0 00002A0A 00000000 0001 0 0 100 00FFFFFF 0 0 0
         )
         .unwrap();
         assert_eq!(stats.link, None);
+        assert!(!stats.capturing_audio);
     }
 
     #[test]

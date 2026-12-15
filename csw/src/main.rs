@@ -1,8 +1,8 @@
 //! csw: the camera software running on each field's Raspberry Pi.
 //!
-//! Registers with the base station, streams previews to it,
-//! records the play of each match on its field, and uploads finished
-//! recordings once the match is over.
+//! Registers with the base station, streams it the previews and audio it
+//! wants, records the play of each match on its field, and uploads each
+//! point's recording once the point is over.
 
 mod audio;
 mod base;
@@ -27,7 +27,7 @@ use clap::Parser;
 use crossbeam_channel::{Sender, bounded};
 use protocol::{
     DEFAULT_AUDIO_DEVICE, DEFAULT_BUFFER, DEFAULT_MARGINS, DEFAULT_PREVIEW_QUALITY,
-    DEFAULT_RECORD_QUALITY, Directive, Focus, Margins, Registration, Timestamp, rig,
+    DEFAULT_RECORD_QUALITY, Directive, Focus, LiveMedia, Margins, Registration, Timestamp, rig,
 };
 use tokio::sync::{Notify, watch};
 use tracing_subscriber::EnvFilter;
@@ -123,6 +123,7 @@ async fn main() -> Result<()> {
     let (buffer, buffer_rx) = watch::channel(DEFAULT_BUFFER);
     let (open_match, open_match_rx) = watch::channel(None);
     let (upload_megabits, upload_megabits_rx) = watch::channel(None);
+    let (live, live_rx) = watch::channel(LiveMedia::default());
     Recorder {
         root: recordings.clone(),
         audio: capturing_audio.clone(),
@@ -141,7 +142,8 @@ async fn main() -> Result<()> {
         audio::Outputs {
             recorder: inputs.clone(),
             live: live_audio,
-            capturing: capturing_audio,
+            wanted: live_rx.clone(),
+            capturing: capturing_audio.clone(),
         },
     );
     let (previews, previews_rx) = tokio::sync::mpsc::channel(LIVE_VIDEO_BUFFER);
@@ -158,6 +160,7 @@ async fn main() -> Result<()> {
             record_quality: record_quality.clone(),
             preview_size: preview_size_rx,
             preview_quality: preview_quality.clone(),
+            live: live_rx,
             focus: focus_rx,
             autofocus,
             frames: inputs.clone(),
@@ -190,9 +193,10 @@ async fn main() -> Result<()> {
         margins,
         buffer,
         upload_megabits,
+        live,
         recording,
     };
-    let reporter = Reporter::new(counters, autofocus_rx, open_match_rx, recordings_dir);
+    let reporter = Reporter::new(counters, autofocus_rx, open_match_rx, capturing_audio, recordings_dir);
     follow_instructions(
         &base,
         discover,
@@ -217,6 +221,7 @@ struct Controlled {
     margins: watch::Sender<Margins>,
     buffer: watch::Sender<Duration>,
     upload_megabits: watch::Sender<Option<u32>>,
+    live: watch::Sender<LiveMedia>,
     /// Set while a match is being recorded. The clock is not stepped then.
     recording: Arc<AtomicBool>,
 }
@@ -317,6 +322,11 @@ async fn follow_instructions(
                 controlled.margins.send_replace(instructions.margins);
                 controlled.buffer.send_replace(instructions.buffer);
                 controlled.upload_megabits.send_replace(instructions.upload_megabits);
+                controlled.live.send_if_modified(|live| {
+                    let changed = *live != instructions.live;
+                    *live = instructions.live;
+                    changed
+                });
                 if let Err(e) = setup.keep(instructions.setup) {
                     tracing::warn!("keeping the rig's setup: {e:#}");
                 }

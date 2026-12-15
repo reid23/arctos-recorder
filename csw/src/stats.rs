@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use std::ffi::CString;
@@ -68,6 +68,7 @@ pub struct Reporter {
     counters: Arc<FrameCounters>,
     autofocus: watch::Receiver<Option<AutofocusOutcome>>,
     open_match: watch::Receiver<Option<OpenMatch>>,
+    capturing_audio: Arc<AtomicBool>,
     /// Where recordings are kept, whose disk is reported.
     recordings: PathBuf,
     /// When last reported, to measure the CPU's use since.
@@ -79,12 +80,14 @@ impl Reporter {
         counters: Arc<FrameCounters>,
         autofocus: watch::Receiver<Option<AutofocusOutcome>>,
         open_match: watch::Receiver<Option<OpenMatch>>,
+        capturing_audio: Arc<AtomicBool>,
         recordings: PathBuf,
     ) -> Reporter {
         Reporter {
             counters,
             autofocus,
             open_match,
+            capturing_audio,
             recordings,
             cpu_times: read_cpu_times(),
         }
@@ -110,6 +113,7 @@ impl Reporter {
             buffer: open_match.as_ref().map(|open_match| open_match.window),
             recording: open_match.map(|open_match| open_match.match_id),
             link: read_link(base_url),
+            capturing_audio: self.capturing_audio.load(Ordering::Relaxed),
         }
     }
 }

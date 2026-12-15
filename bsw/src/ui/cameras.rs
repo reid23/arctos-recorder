@@ -70,7 +70,7 @@ fn Camera(id: String) -> Element {
     let online = status.as_ref().is_some_and(|status| status.online);
     let stray = stray_recordings.read().get(&id).cloned();
     let address = status.as_ref().map(|s| s.address);
-    let hearing_audio = status.as_ref().is_some_and(|s| s.hearing_audio);
+    let capturing_audio = status.as_ref().is_some_and(|s| s.capturing_audio);
     let software_id = status.as_ref().and_then(|status| status.software_id.clone());
     let audio_devices = status.map(|s| s.audio_devices).unwrap_or_default();
     let expected_software_id = hub.expected_camera_software_id.as_ref();
@@ -78,6 +78,7 @@ fn Camera(id: String) -> Element {
         .is_some_and(|expected| software_id.as_ref() != Some(expected));
     let settings = settings.read();
     let camera = settings.cameras.get(&id).cloned().unwrap_or_default();
+    let streaming = settings.stream_destination(&id).is_some();
     let field_status = camera
         .field
         .as_ref()
@@ -97,6 +98,17 @@ fn Camera(id: String) -> Element {
             let field = Some(e.value()).filter(|f| !f.is_empty());
             hub.update_settings(|s| s.cameras.entry(id.clone()).or_default().field = field);
         }
+    };
+    let set_live_stream = {
+        let (hub, id) = (hub.clone(), id.clone());
+        move |e: FormEvent| {
+            let on = e.checked();
+            hub.update_settings(|s| s.cameras.entry(id.clone()).or_default().live_stream = on);
+        }
+    };
+    let request_preview = {
+        let (hub, id) = (hub.clone(), id.clone());
+        move |_| hub.request_preview(&id)
     };
     let set_stream_url = {
         let (hub, id) = (hub.clone(), id.clone());
@@ -233,33 +245,43 @@ fn Camera(id: String) -> Element {
                 if let Some(match_id) = stray.filter(|_| online) {
                     StrayRecording { camera: id.clone(), match_id }
                 }
+                label { class: "live-stream",
+                    title: "Restream this camera's stitched view to its stream server. The camera only streams \
+                            its previews while this is on; otherwise they are sent when asked for.",
+                    input {
+                        r#type: "checkbox",
+                        checked: camera.live_stream,
+                        onchange: set_live_stream,
+                    }
+                    "Live stream"
+                }
                 label { class: "stream",
-                    title: if settings.workflow.live_stream {
+                    title: if camera.live_stream {
                         "The RTMP server to restream this camera's stitched view to, e.g. YouTube Live's"
                     } else {
-                        "Live streaming is off in the settings"
+                        "Live streaming is off for this camera"
                     },
                     span { "Stream server" }
                     input {
                         r#type: "text",
                         placeholder: "rtmp://a.rtmp.youtube.com/live2",
                         value: camera.stream_url.clone().unwrap_or_default(),
-                        disabled: !settings.workflow.live_stream,
+                        disabled: !camera.live_stream,
                         onchange: set_stream_url,
                     }
                 }
                 label { class: "stream",
-                    title: if settings.workflow.live_stream {
+                    title: if camera.live_stream {
                         "The key the stream server gave for this camera's stream"
                     } else {
-                        "Live streaming is off in the settings"
+                        "Live streaming is off for this camera"
                     },
                     span { "Stream key" }
                     input {
                         r#type: "password",
                         autocomplete: "off",
                         value: camera.stream_key.clone().unwrap_or_default(),
-                        disabled: !settings.workflow.live_stream,
+                        disabled: !camera.live_stream,
                         onchange: set_stream_key,
                     }
                 }
@@ -267,6 +289,14 @@ fn Camera(id: String) -> Element {
                     div { class: "camera-actions",
                         if software_outdated {
                             span { class: "error", "Camera software is out of date. Update it." }
+                        }
+                        if !streaming {
+                            button {
+                                title: "Have the camera send a new preview. It only streams them while live streaming.",
+                                disabled: !online,
+                                onclick: request_preview,
+                                "Request preview"
+                            }
                         }
                         button {
                             title: "Show the left camera's feed on the right and vice versa",
@@ -284,11 +314,11 @@ fn Camera(id: String) -> Element {
                     }
                     div { class: "mic",
                         label {
-                            class: if hearing_audio { "" } else { "error" },
-                            title: if hearing_audio {
+                            class: if capturing_audio { "" } else { "error" },
+                            title: if capturing_audio {
                                 "Which of the camera's microphones records the matches' sound"
                             } else {
-                                "No audio is arriving from this camera"
+                                "The camera can't capture this microphone"
                             },
                             "mic:"
                             select { onchange: set_audio_device,
@@ -307,7 +337,7 @@ fn Camera(id: String) -> Element {
                             }
                         }
                         button {
-                            title: "Record three seconds of the audio arriving now and play them back",
+                            title: "Record three seconds of the microphone and play them back",
                             disabled: mic_test() != MicTest::Idle,
                             onclick: test_microphone,
                             "{mic_label}"
@@ -332,6 +362,8 @@ enum MicTest {
 }
 
 const MIC_TEST: Duration = Duration::from_secs(3);
+/// How long a camera not streaming its audio may take to start for a test.
+const MIC_TEST_START: Duration = Duration::from_secs(3);
 
 const PLAY_MICROPHONE: &str = r#"
 const binary = atob(await dioxus.recv());
@@ -352,7 +384,11 @@ await new Promise((resolve) => {
 async fn record_microphone(hub: &crate::hub::Hub, camera: &str) -> Option<Vec<u8>> {
     let link = hub.link(camera)?;
     let mut incoming = link.audio.subscribe();
-    let mut pcm = Vec::new();
+    let _testing = TestingMicrophone::new(hub, camera);
+    let mut pcm = match tokio::time::timeout(MIC_TEST_START, incoming.recv()).await {
+        Ok(Ok(chunk)) => chunk.to_vec(),
+        _ => return None,
+    };
     let deadline = tokio::time::Instant::now() + MIC_TEST;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -366,6 +402,30 @@ async fn record_microphone(hub: &crate::hub::Hub, camera: &str) -> Option<Vec<u8
         }
     }
     Some(microphone_wav(&pcm))
+}
+
+/// Marks a camera's microphone as being tested while it lives, so the
+/// camera streams its audio.
+struct TestingMicrophone<'a> {
+    hub: &'a crate::hub::Hub,
+    camera: String,
+}
+
+impl<'a> TestingMicrophone<'a> {
+    fn new(hub: &'a crate::hub::Hub, camera: &str) -> Self {
+        hub.mic_tests.send_modify(|cameras| {
+            cameras.insert(camera.to_owned());
+        });
+        TestingMicrophone { hub, camera: camera.to_owned() }
+    }
+}
+
+impl Drop for TestingMicrophone<'_> {
+    fn drop(&mut self) {
+        self.hub.mic_tests.send_modify(|cameras| {
+            cameras.remove(&self.camera);
+        });
+    }
 }
 
 fn microphone_wav(pcm: &[u8]) -> Vec<u8> {
