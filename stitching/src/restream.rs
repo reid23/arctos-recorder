@@ -1,5 +1,5 @@
-//! Restreaming a stitched live preview over RTMP (e.g. to YouTube Live)
-//! using `ffmpeg`.
+//! Restreaming a stitched live preview over RTMP (e.g. to YouTube Live),
+//! or to a virtual camera, using `ffmpeg`.
 
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
@@ -11,7 +11,7 @@ use bytes::Bytes;
 use protocol::rig;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStderr, Command};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -113,13 +113,13 @@ pub fn bitrate_args(bitrate: f64) -> [String; 6] {
 pub async fn stream(
     destination: &Destination,
     bitrate: f64,
-    mut frames: watch::Receiver<Option<Bytes>>,
+    frames: watch::Receiver<Option<Bytes>>,
     audio: Audio<'_>,
     sent: Arc<AtomicU64>,
 ) -> Result<()> {
     let fps = live::FPS.to_string();
     let encoding = LiveEncoding::find().await?;
-    let mut ffmpeg = Command::new(ffmpeg_program())
+    let ffmpeg = Command::new(ffmpeg_program())
         .args(["-loglevel", "error"])
         .args(encoding.input_args)
         .args([
@@ -147,17 +147,73 @@ pub async fn stream(
         .kill_on_drop(true)
         .spawn()
         .context("starting ffmpeg")?;
+    tracing::info!("restreaming to {}", destination.server);
+    feed(ffmpeg, frames, sent, |errors| destination.redact(errors)).await
+}
+
+/// Writes the stitched preview JPEGs to the v4l2loopback `device` (e.g.
+/// `/dev/video20`), for programs such as OBS to take as a camera, and
+/// `audio` to the PulseAudio sink `audio_sink`, if any, until `frames`
+/// closes or ffmpeg fails, or (returning `Ok`) until they change size.
+pub async fn to_virtual_camera(
+    device: &str,
+    audio_sink: Option<&str>,
+    frames: watch::Receiver<Option<Bytes>>,
+    audio: Audio<'_>,
+) -> Result<()> {
+    let fps = live::FPS.to_string();
+    let mut command = Command::new(ffmpeg_program());
+    command
+        .args(["-loglevel", "error"])
+        .args([
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-f",
+            "mjpeg",
+            "-framerate",
+            "1000",
+            "-i",
+            "-",
+        ]);
+    if audio_sink.is_some() {
+        command.args(audio.input_args());
+    }
+    command
+        .args(["-map", "0:v", "-r", &fps, "-fps_mode", "cfr", "-pix_fmt", "yuv420p"])
+        .args(["-f", "v4l2", device]);
+    if let Some(sink) = audio_sink {
+        command
+            .args(["-map", "1:a", "-af", "aresample=async=1", "-f", "pulse", "-device", sink])
+            .arg(sink);
+    }
+    let ffmpeg = command
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting ffmpeg")?;
+    tracing::info!("streaming to the virtual camera {device}");
+    feed(ffmpeg, frames, Arc::default(), str::to_owned).await
+}
+
+/// Feeds `frames` to `ffmpeg`, which reads them on its standard input, as
+/// [`stream`] says. `redact` hides secrets in ffmpeg's errors.
+async fn feed(
+    mut ffmpeg: Child,
+    mut frames: watch::Receiver<Option<Bytes>>,
+    sent: Arc<AtomicU64>,
+    redact: impl Fn(&str) -> String,
+) -> Result<()> {
     let mut stdin = ffmpeg.stdin.take().expect("piped stdin");
     sent.store(0, Ordering::Relaxed);
     let errors = tokio::spawn(last_lines(
         ffmpeg.stderr.take().expect("piped stderr"),
         sent,
     ));
-    tracing::info!("restreaming to {}", destination.server);
     let mut size = None;
     loop {
         tokio::select! {
-            status = ffmpeg.wait() => return Err(failure(destination, status, errors).await),
+            status = ffmpeg.wait() => return Err(failure(status, errors, &redact).await),
             changed = frames.changed() => changed?,
         }
         let jpeg = frames.borrow_and_update().clone();
@@ -169,7 +225,7 @@ pub async fn stream(
                 return Ok(());
             }
             if stdin.write_all(&jpeg).await.is_err() {
-                return Err(failure(destination, ffmpeg.wait().await, errors).await);
+                return Err(failure(ffmpeg.wait().await, errors, &redact).await);
             }
         }
     }
@@ -177,9 +233,9 @@ pub async fn stream(
 
 /// Why ffmpeg stopped: what it last wrote to stderr, or else how it exited.
 async fn failure(
-    destination: &Destination,
     status: std::io::Result<ExitStatus>,
     errors: JoinHandle<VecDeque<String>>,
+    redact: impl Fn(&str) -> String,
 ) -> anyhow::Error {
     let errors = Vec::from(errors.await.unwrap_or_default());
     if errors.is_empty() {
@@ -188,7 +244,7 @@ async fn failure(
             Err(e) => anyhow!("ffmpeg stopped: {e}"),
         }
     } else {
-        anyhow!("ffmpeg failed: {}", destination.redact(&errors.join(" / ")))
+        anyhow!("ffmpeg failed: {}", redact(&errors.join(" / ")))
     }
 }
 

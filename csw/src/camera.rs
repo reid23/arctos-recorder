@@ -7,7 +7,8 @@
 //! has a thread encoding every fourth preview frame. The right camera's
 //! frames sent live are the ones nearest in time to the left camera's, so the
 //! base station can pair them. Previews are only sent while the base station
-//! streams them, or one pair when it asks.
+//! streams them, or one pair when it asks. Streaming at full rate, every
+//! frame is encoded at the recording resolution and sent live.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -98,6 +99,8 @@ struct Job {
     streams: Streams,
     request: Request,
     /// Whether the full-resolution frame is to be encoded.
+    full: bool,
+    /// Whether the full-resolution frame is recorded.
     record: bool,
     /// Whether the encoded frame is also sent live.
     preview: bool,
@@ -180,8 +183,12 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                     encoder.outputs.autofocus.send_replace(Some(outcome));
                 }
                 let complete = request.status() == RequestStatus::Complete;
+                let live = *encoder.outputs.live.borrow();
                 let record = complete && encoder.outputs.recording.load(Ordering::Relaxed);
-                let preview_decimation = if record {
+                let full = record || (complete && live.full_rate);
+                let preview_decimation = if live.full_rate {
+                    1
+                } else if record {
                     rig::RECORD_PREVIEW_DECIMATION
                 } else {
                     rig::IDLE_PREVIEW_DECIMATION
@@ -189,17 +196,17 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                 let pick = complete
                     .then(|| picker.pick(side, request.sequence(), sensor_nanos, preview_decimation))
                     .flatten();
-                let live = *encoder.outputs.live.borrow();
                 let answers_request = requested.answers(live.preview_requests, side, sensor_nanos, pick);
                 let preview = pick.is_some() && (live.previews || answers_request);
                 let job = Job {
                     side,
                     streams: rigs[side.index()].streams,
                     request,
+                    full,
                     record,
                     preview,
                 };
-                if job.record {
+                if job.full {
                     record_jobs_tx.send(job).map_err(|_| anyhow!("encoders stopped"))?;
                 } else if job.preview {
                     preview_jobs[side.index()]
@@ -691,7 +698,9 @@ impl Encoder {
                     .is_ok();
                 self.outputs.counters.count_preview(frame.side, sent);
             }
-            self.outputs.frames.send(Input::Frame(frame))?;
+            if job.record {
+                self.outputs.frames.send(Input::Frame(frame))?;
+            }
         }
         bail!("job channel closed")
     }

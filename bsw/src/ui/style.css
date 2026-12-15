@@ -483,8 +483,20 @@ progress::-webkit-progress-value {
 .camera-footer .live-stream {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 12px;
   margin-top: 3px;
+}
+
+.camera-footer .live-stream .stream {
+  flex: 1;
+  margin-top: 0;
+}
+
+.camera-footer .live-stream > label:last-child {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
 }
 
 .camera-footer .stream {
@@ -499,7 +511,8 @@ progress::-webkit-progress-value {
   width: 84px;
 }
 
-.camera-footer .stream input {
+.camera-footer .stream input,
+.camera-footer .stream select {
   flex: 1;
   min-width: 0;
 }

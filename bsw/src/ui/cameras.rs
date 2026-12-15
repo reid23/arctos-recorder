@@ -10,7 +10,8 @@ use protocol::{DEFAULT_AUDIO_DEVICE, Directive};
 use super::{Drag, Splitter, arctos_url, calibration, start_drag, use_hub, use_runtime, use_watch};
 use crate::hub::FieldStatus;
 use crate::server::Feed;
-use crate::settings::{Align, Overlay, Stitching};
+use crate::settings::{Align, LiveStream, Overlay};
+use crate::virtual_camera;
 use stitching::overlay::PAGE_SIZE;
 
 #[component]
@@ -78,7 +79,13 @@ fn Camera(id: String) -> Element {
         .is_some_and(|expected| software_id.as_ref() != Some(expected));
     let settings = settings.read();
     let camera = settings.cameras.get(&id).cloned().unwrap_or_default();
-    let streaming = settings.stream_destination(&id).is_some();
+    let streaming = settings.streams_live(&id);
+    let stitched_here = settings.stitches_live_locally(&id);
+    let virtual_cameras = if camera.live_stream == LiveStream::VirtualCamera {
+        virtual_camera::devices()
+    } else {
+        Vec::new()
+    };
     let field_status = camera
         .field
         .as_ref()
@@ -88,7 +95,7 @@ fn Camera(id: String) -> Element {
     let scoreboard = camera
         .field
         .as_ref()
-        .filter(|_| settings.overlay.enabled && settings.stitching == Stitching::Cloud)
+        .filter(|_| settings.overlay.enabled && !stitched_here)
         .map(|field| arctos_url(&arctos::scoreboard_path(&settings.arctos.tournament, field)));
     let overlay_style = overlay_style(&settings.overlay, view_width());
 
@@ -102,8 +109,26 @@ fn Camera(id: String) -> Element {
     let set_live_stream = {
         let (hub, id) = (hub.clone(), id.clone());
         move |e: FormEvent| {
+            let live_stream = match e.value().as_str() {
+                "rtmp" => LiveStream::Rtmp,
+                "virtual_camera" => LiveStream::VirtualCamera,
+                _ => LiveStream::Off,
+            };
+            hub.update_settings(|s| s.cameras.entry(id.clone()).or_default().live_stream = live_stream);
+        }
+    };
+    let set_stream_only = {
+        let (hub, id) = (hub.clone(), id.clone());
+        move |e: FormEvent| {
             let on = e.checked();
-            hub.update_settings(|s| s.cameras.entry(id.clone()).or_default().live_stream = on);
+            hub.update_settings(|s| s.cameras.entry(id.clone()).or_default().stream_only = on);
+        }
+    };
+    let set_virtual_camera = {
+        let (hub, id) = (hub.clone(), id.clone());
+        move |e: FormEvent| {
+            let device = Some(e.value()).filter(|d| !d.is_empty());
+            hub.update_settings(|s| s.cameras.entry(id.clone()).or_default().virtual_camera = device);
         }
     };
     let request_preview = {
@@ -216,22 +241,19 @@ fn Camera(id: String) -> Element {
                 }
             }
             div {
-                class: if settings.stitching == Stitching::Cloud { "viewer wide" } else { "viewer" },
+                class: if stitched_here { "viewer" } else { "viewer wide" },
                 onresize: move |e| {
                     if let Ok(size) = e.get_content_box_size() {
                         view_width.set(size.width);
                     }
                 },
-                match settings.stitching {
-                    Stitching::Local => rsx! {
-                        img { class: "panorama", src: Feed::Panorama.url(&id) }
-                    },
-                    Stitching::Cloud => rsx! {
-                        div { class: "pair",
-                            img { src: Feed::Left.url(&id) }
-                            img { src: Feed::Right.url(&id) }
-                        }
-                    },
+                if stitched_here {
+                    img { class: "panorama", src: Feed::Panorama.url(&id) }
+                } else {
+                    div { class: "pair",
+                        img { src: Feed::Left.url(&id) }
+                        img { src: Feed::Right.url(&id) }
+                    }
                 }
                 if let Some(src) = scoreboard {
                     iframe { class: "scoreboard", style: overlay_style, src }
@@ -239,50 +261,78 @@ fn Camera(id: String) -> Element {
             }
             div { class: "camera-footer",
                 match field_status {
+                    _ if camera.stream_only => rsx! { p { class: "muted", "Streaming only; not recording." } },
                     Some(status) => rsx! { FieldSummary { status } },
                     None => rsx! { p { class: "muted", "Not assigned to a field; not recording." } },
                 }
                 if let Some(match_id) = stray.filter(|_| online) {
                     StrayRecording { camera: id.clone(), match_id }
                 }
-                label { class: "live-stream",
-                    title: "Restream this camera's stitched view to its stream server. The camera only streams \
-                            its previews while this is on; otherwise they are sent when asked for.",
-                    input {
-                        r#type: "checkbox",
-                        checked: camera.live_stream,
-                        onchange: set_live_stream,
+                div { class: "live-stream",
+                    label { class: "stream",
+                        title: "Where this camera's stitched view goes. The camera only streams its previews \
+                                while it goes somewhere (or streams only); otherwise they are sent when asked for.",
+                        span { "Live stream" }
+                        select { onchange: set_live_stream,
+                            for (value, kind, label) in [
+                                ("off", LiveStream::Off, "Off"),
+                                ("rtmp", LiveStream::Rtmp, "RTMP"),
+                                ("virtual_camera", LiveStream::VirtualCamera, "Virtual camera"),
+                            ] {
+                                option { value, selected: camera.live_stream == kind, "{label}" }
+                            }
+                        }
                     }
-                    "Live stream"
-                }
-                label { class: "stream",
-                    title: if camera.live_stream {
-                        "The RTMP server to restream this camera's stitched view to, e.g. YouTube Live's"
-                    } else {
-                        "Live streaming is off for this camera"
-                    },
-                    span { "Stream server" }
-                    input {
-                        r#type: "text",
-                        placeholder: "rtmp://a.rtmp.youtube.com/live2",
-                        value: camera.stream_url.clone().unwrap_or_default(),
-                        disabled: !camera.live_stream,
-                        onchange: set_stream_url,
+                    label {
+                        title: "Stream every frame at full resolution all the time, and record no matches. \
+                                Takes about 550 Mbps of the network.",
+                        input {
+                            r#type: "checkbox",
+                            checked: camera.stream_only,
+                            onchange: set_stream_only,
+                        }
+                        "Stream only"
                     }
                 }
-                label { class: "stream",
-                    title: if camera.live_stream {
-                        "The key the stream server gave for this camera's stream"
-                    } else {
-                        "Live streaming is off for this camera"
-                    },
-                    span { "Stream key" }
-                    input {
-                        r#type: "password",
-                        autocomplete: "off",
-                        value: camera.stream_key.clone().unwrap_or_default(),
-                        disabled: !camera.live_stream,
-                        onchange: set_stream_key,
+                if camera.live_stream == LiveStream::Rtmp {
+                    label { class: "stream",
+                        title: "The RTMP server to restream this camera's stitched view to, e.g. YouTube Live's",
+                        span { "Stream server" }
+                        input {
+                            r#type: "text",
+                            placeholder: "rtmp://a.rtmp.youtube.com/live2",
+                            value: camera.stream_url.clone().unwrap_or_default(),
+                            onchange: set_stream_url,
+                        }
+                    }
+                    label { class: "stream",
+                        title: "The key the stream server gave for this camera's stream",
+                        span { "Stream key" }
+                        input {
+                            r#type: "password",
+                            autocomplete: "off",
+                            value: camera.stream_key.clone().unwrap_or_default(),
+                            onchange: set_stream_key,
+                        }
+                    }
+                }
+                if camera.live_stream == LiveStream::VirtualCamera {
+                    label { class: "stream",
+                        title: "The v4l2loopback device to show this camera's stitched view on (see the README). \
+                                Its sound goes to the audio device Arctos-{id}; record its monitor.",
+                        span { "Device" }
+                        select { onchange: set_virtual_camera,
+                            option { value: "", selected: camera.virtual_camera.is_none(),
+                                if virtual_cameras.is_empty() { "(no v4l2loopback devices)" } else { "(choose)" }
+                            }
+                            for device in virtual_cameras {
+                                option {
+                                    selected: camera.virtual_camera.as_ref() == Some(&device.path),
+                                    value: "{device.path}",
+                                    "{device.name} ({device.path})"
+                                }
+                            }
+                        }
                     }
                 }
                 div { class: "camera-controls",
@@ -292,7 +342,8 @@ fn Camera(id: String) -> Element {
                         }
                         if !streaming {
                             button {
-                                title: "Have the camera send a new preview. It only streams them while live streaming.",
+                                title: "Have the camera send a new preview. It only streams them while live streaming \
+                                        or streaming only.",
                                 disabled: !online,
                                 onclick: request_preview,
                                 "Request preview"

@@ -18,6 +18,7 @@ mod logs;
 mod network;
 mod performance;
 mod restream;
+mod virtual_camera;
 mod server;
 mod settings;
 mod ui;

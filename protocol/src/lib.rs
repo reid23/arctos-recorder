@@ -182,6 +182,9 @@ pub struct Instructions {
 pub struct LiveMedia {
     /// Stream previews, as for a live stream or calibrating.
     pub previews: bool,
+    /// Stream every frame, at the recording resolution, instead of samples
+    /// of them.
+    pub full_rate: bool,
     /// While not streaming previews, the camera sends one pair of them each
     /// time this changes, and once when it starts.
     pub preview_requests: u32,

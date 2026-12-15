@@ -205,18 +205,39 @@ impl Default for Panes {
     }
 }
 
+/// Where a camera's stitched live preview goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveStream {
+    #[default]
+    Off,
+    /// Restreamed to an RTMP server, such as YouTube Live's.
+    Rtmp,
+    /// Shown on this computer as a camera, for programs such as OBS. It is
+    /// stitched here even when stitching in the cloud.
+    VirtualCamera,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CameraSettings {
-    /// Name of the Arctos field this camera records.
+    /// Name of the Arctos field this camera records, and whose scoreboard
+    /// its live preview shows.
     pub field: Option<String>,
-    /// Restream the camera's stitched live preview to its stream URL. Only
-    /// then, or while calibrating, does the camera stream its previews.
-    pub live_stream: bool,
+    /// Stream every frame at full resolution, all the time, instead of
+    /// recording the field's matches.
+    pub stream_only: bool,
+    /// Where the camera's stitched live preview goes. Only while it goes
+    /// somewhere (or the camera streams only, or is being calibrated) does
+    /// the camera stream its previews.
+    pub live_stream: LiveStream,
     /// URL of the RTMP server to restream the stitched live preview to.
     pub stream_url: Option<String>,
     /// The key the RTMP server gave for the stream, which ends its URL.
     pub stream_key: Option<String>,
+    /// The v4l2loopback device (e.g. `/dev/video20`) to stream to as a
+    /// virtual camera.
+    pub virtual_camera: Option<String>,
     /// A copy of the setup the camera keeps: replaced by the camera's when
     /// it connects with one, and given to a camera that keeps none.
     #[serde(flatten)]
@@ -350,13 +371,36 @@ impl Settings {
         self.cameras.values().filter_map(|c| c.field.as_deref())
     }
 
-    /// Where to restream a camera's live preview, if anywhere.
+    /// The RTMP server to restream a camera's live preview to, if any.
     pub fn stream_destination(&self, camera: &str) -> Option<Destination> {
-        let camera = self.cameras.get(camera).filter(|camera| camera.live_stream)?;
+        let camera = self.cameras.get(camera).filter(|camera| camera.live_stream == LiveStream::Rtmp)?;
         Some(Destination {
             server: camera.stream_url.clone().filter(|url| !url.is_empty())?,
             key: camera.stream_key.clone().unwrap_or_default(),
         })
+    }
+
+    /// The virtual camera device to stream a camera's live preview to, if
+    /// any.
+    pub fn virtual_camera(&self, camera: &str) -> Option<&str> {
+        let camera = self.cameras.get(camera).filter(|camera| camera.live_stream == LiveStream::VirtualCamera)?;
+        camera.virtual_camera.as_deref()
+    }
+
+    pub fn stream_only(&self, camera: &str) -> bool {
+        self.cameras.get(camera).is_some_and(|camera| camera.stream_only)
+    }
+
+    /// Whether a camera streams its previews and audio for their own sake.
+    pub fn streams_live(&self, camera: &str) -> bool {
+        self.stream_only(camera)
+            || self.stream_destination(camera).is_some()
+            || self.virtual_camera(camera).is_some()
+    }
+
+    /// Whether a camera's live preview is stitched on this computer.
+    pub fn stitches_live_locally(&self, camera: &str) -> bool {
+        self.stitching == Stitching::Local || self.virtual_camera(camera).is_some()
     }
 
     /// Size of a camera's stitched live preview.

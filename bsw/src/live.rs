@@ -59,7 +59,7 @@ async fn show_overlay(
     let wanted = |settings: &Settings| {
         settings
             .live_overlay(&camera)
-            .filter(|_| settings.stitching == Stitching::Local)
+            .filter(|_| settings.stitches_live_locally(&camera))
             .map(|overlay| (overlay, settings.live_size(&camera)))
     };
     let mut settings = hub.settings.subscribe();
@@ -81,7 +81,8 @@ async fn show_overlay(
 }
 
 /// Stitches the previews into [`CameraLink::panorama`] while stitching
-/// locally or calibrating the camera. The GPU is only set up once it is
+/// them locally (see [`Settings::stitches_live_locally`]) or calibrating
+/// the camera. The GPU is only set up once it is
 /// needed.
 fn stitch_locally(
     runtime: &Handle,
@@ -107,7 +108,7 @@ fn stitch_locally(
             }
             Err(error) => return Err(error.into()),
         };
-        if hub.settings.borrow().stitching != Stitching::Local
+        if !hub.settings.borrow().stitches_live_locally(camera)
             && !hub.calibrating.borrow().contains(camera)
         {
             continue;

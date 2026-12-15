@@ -511,7 +511,8 @@ impl Hub {
         if settings.swaps_sides(camera) {
             losses.reverse();
         }
-        let field = settings.cameras.get(camera).and_then(|c| c.field.as_ref());
+        // A camera streaming only records nothing.
+        let field = settings.cameras.get(camera).filter(|c| !c.stream_only).and_then(|c| c.field.as_ref());
         let setup = settings.cameras.get(camera).map(|c| c.setup.clone()).unwrap_or_default();
         let fields = self.fields.borrow();
         let field_status = field.and_then(|field| fields.get(field));
@@ -672,6 +673,7 @@ impl Hub {
             settings
                 .cameras
                 .get(camera)
+                .filter(|camera| !camera.stream_only)
                 .and_then(|camera| camera.field.as_ref())
                 .and_then(|field| fields.get(field))
                 .map_or(Directive::Idle, |status| status.directive.clone())
@@ -681,13 +683,15 @@ impl Hub {
         self.told.lock().unwrap().get(camera) != Some(&(directive, live))
     }
 
-    /// What `camera` should stream: everything while it live streams,
-    /// previews while it is calibrated, audio while its microphone is
-    /// tested, and otherwise only the previews asked for.
+    /// What `camera` should stream: everything while it live streams (every
+    /// frame while it streams only), previews while it is calibrated, audio
+    /// while its microphone is tested, and otherwise only the previews asked
+    /// for.
     fn live_media(&self, camera: &str, settings: &Settings) -> LiveMedia {
-        let streaming = settings.stream_destination(camera).is_some();
+        let streaming = settings.streams_live(camera);
         LiveMedia {
             previews: streaming || self.calibrating.borrow().contains(camera),
+            full_rate: settings.stream_only(camera),
             preview_requests: self.preview_requests.borrow().get(camera).copied().unwrap_or_default(),
             audio: streaming || self.mic_tests.borrow().contains(camera),
         }
@@ -922,6 +926,7 @@ async fn follow_stitch_config(hub: Arc<Hub>, camera: String, link: Arc<CameraLin
 #[cfg(test)]
 mod tests {
     use stitching::geometry::Orientation;
+    use crate::settings::LiveStream;
 
     use super::*;
 
@@ -1082,12 +1087,22 @@ mod tests {
         hub.mic_tests.send_modify(BTreeSet::clear);
 
         hub.update_settings(|settings| {
-            let camera = settings.cameras.entry("ar-1".to_owned()).or_default();
-            camera.live_stream = true;
-            camera.stream_url = Some("rtmp://example.org/live".to_owned());
+            settings.cameras.entry("ar-1".to_owned()).or_default().live_stream = LiveStream::Rtmp;
+        });
+        assert!(!live().previews, "there is nowhere to stream to");
+        hub.update_settings(|settings| {
+            settings.cameras.entry("ar-1".to_owned()).or_default().stream_url = Some("rtmp://example.org/live".to_owned());
         });
         let streaming = live();
-        assert!(streaming.previews && streaming.audio);
+        assert!(streaming.previews && streaming.audio && !streaming.full_rate);
+
+        hub.update_settings(|settings| {
+            let camera = settings.cameras.entry("ar-1".to_owned()).or_default();
+            camera.live_stream = LiveStream::Off;
+            camera.stream_only = true;
+        });
+        let streaming_only = live();
+        assert!(streaming_only.previews && streaming_only.audio && streaming_only.full_rate);
         let _ = std::fs::remove_dir_all(&root);
     }
 

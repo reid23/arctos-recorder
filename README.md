@@ -293,14 +293,36 @@ uploads it to the match on Arctos (see Jobs). One recording can be
 stitched while another uploads, and stitching gives way to the live
 previews, so it slows down while they are being stitched. The recording
 is deleted from the base station only once the video is on Arctos. Each camera's
-stitched live preview can be restreamed to an RTMP server such as YouTube
-Live's: tick Live stream in the camera's box and enter the server's URL
-and the stream key it gives you. Only a camera live streaming (or being
-calibrated) streams its previews and audio to the base station, leaving
-the network to the uploads; otherwise its box shows the last preview,
-and Request preview has it send a new one. Test mic has the camera send
-its audio for the test, and the mic box turns red while the camera can't
-capture the microphone.
+stitched live preview can be live streamed, as chosen in its box:
+
+- **RTMP** restreams it to a server such as YouTube Live's: enter the
+  server's URL and the stream key it gives you.
+- **Virtual camera** shows it on the base station as a camera, for
+  programs such as OBS, and its sound as an audio device named
+  `Arctos-<camera>` (record its monitor). It is stitched on the base
+  station even when stitching in the cloud. Virtual cameras are
+  v4l2loopback devices, so this is Linux only; make some once with, e.g.,
+
+  ```sh
+  sudo apt install v4l2loopback-dkms
+  sudo modprobe v4l2loopback devices=4 video_nr=20,21,22,23 exclusive_caps=1 \
+    card_label="Arctos 1","Arctos 2","Arctos 3","Arctos 4"
+  ```
+
+  (add the options to `/etc/modprobe.d/` to keep them across restarts;
+  other programs' loopback devices, such as a phone webcam's, need their
+  own labels there too), then choose one in the camera's box.
+
+Only a camera live streaming (or being calibrated) streams its previews
+and audio to the base station, leaving the network to the uploads;
+otherwise its box shows the last preview, and Request preview has it
+send a new one. Test mic has the camera send its audio for the test, and
+the mic box turns red while the camera can't capture the microphone.
+
+**Stream only** in a camera's box has it record no matches and instead
+stream every frame at full resolution (2304 by 1296 a side, 56 fps) all
+the time, about 550 Mbps at the default quality: within a camera's
+gigabit link, but two such cameras fill a gigabit base station port.
 
 The Live Stream settings set the width of the stitched live previews and
 the streams' bitrate, and the size and JPEG quality of the previews the
