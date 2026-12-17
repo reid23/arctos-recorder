@@ -1,12 +1,10 @@
-# Arctos Recorder
-
+* Arctos Recorder
 This repository will contain the system for automatically recording
 and editing Jugger games and uploading them to Arctos.
 
-
-## Objectives
-
+** Objectives
 This system aims to:
+
 - remove the requirement for a camera operator
 - eliminate tedious manual editing, compiling, and uploading of match
   footage
@@ -17,15 +15,14 @@ This system aims to:
 - increase the odds that games are actually recorded!
   - reduce reliance on player-supplied phones, with their variable
     storage capacity and battery life
-	
-## Assumptions
 
+** Assumptions
 - There is a (singular) power outlet available
 - There is cell service.
 
-## Requirements
-
+** Requirements
 The system shall:
+
 1. get match footage on Arctos within 30 minutes of the end of the
    match (ie, live is not necessary. live would be nice but it doesn't
    really affect our actual goals)
@@ -37,14 +34,14 @@ The system shall:
    record five fields.
 6. have a BOM cost less than $ 1250 to initially purchase for five
    fields (can be reasonably paid off by a tournament over 3-ish years)
-8. cost less than $ 25 per tournament day to operate.
-9. not require any existing field infrastructure besides the two bullets
+7. cost less than $ 25 per tournament day to operate.
+8. not require any existing field infrastructure besides the two bullets
    listed in [[#Assumptions]]
-10. not require any player-supplied hardware.
+9. not require any player-supplied hardware.
 
-### Initial Decisions/Conclusions
-
+*** Initial Decisions/Conclusions
 A couple of things were immediately ruled out by these requirements:
+
 - using player-provided phones. This is a lot of risk since we won't
   have hardware access for testing.
 - single cameras: to get the whole field in view, the mount must be
@@ -58,17 +55,17 @@ A couple of things were immediately ruled out by these requirements:
 
 Given these, I decided on the architecture described below.
 
-## System Overview
-
-There is one central computer running the `bsw` (base software) app.
+** System Overview
+There is one central computer running the =bsw= (base software) app.
 It is connected to a PoE (Power over Ethernet) switch, which has
 ethernet cables to a camera rig on each field. The camera rigs run
-the `csw` (camera software) app.
+the =csw= (camera software) app.
 
-The central computer will be connected to the internet via a cell 
-hotspot. On a field with good cell service, this provides 10-15 Mbps 
-of upload bandwidth, which is enough for one 4-6Mbps live stream 
+The central computer will be connected to the internet via a cell
+hotspot. On a field with good cell service, this provides 10-15 Mbps
+of upload bandwidth, which is enough for one 4-6Mbps live stream
 plus uploading the recordings. For more fields, options are:
+
 - bond multiple phone's hotspots together, with openmptcprouter or
   similar
 - don't live stream and just provide the match recordings
@@ -77,73 +74,79 @@ plus uploading the recordings. For more fields, options are:
 - some combination of the above
 
 Live streams also look surprisingly decent even at very low bitrates;
-a 2Mbps stream is not out of the question. Especially given that the 
-full-resolution video is still being recorded and published, it's 
+a 2Mbps stream is not out of the question. Especially given that the
+full-resolution video is still being recorded and published, it's
 quite good.
 
 The camera rigs will be mounted on 2.7m tripods and spaced at least 1m
 away from the edge of the field. They will have:
+
 - a Raspberry Pi 5 with 2GB+ RAM
 - a PoE HAT
 - two wide angle CSI cameras
 - a USB microphone
 - a cooling system (copecopecope)
 
-The mounting height and distance were chosen based on the availability 
-of cost-effective tripods; a different height can work but may require 
-a different minimum distance from the field and different camera 
-positions. Requirement 2 (to capture all play in the footage) means that 
+The mounting height and distance were chosen based on the availability
+of cost-effective tripods; a different height can work but may require
+a different minimum distance from the field and different camera
+positions. Requirement 2 (to capture all play in the footage) means that
 we need a much taller tripod than normal, because we need to be able to
 see above the near players to the other side of the field.
 
 The system looks like this:
+
+#+begin_export html
 <img width="720" alt="camera rig image" src="https://github.com/user-attachments/assets/18a3816f-19eb-4d7d-87cd-c3da7d7b8fed" />
+#+end_export
 
-### BOM
-
+*** BOM
 The full hardware BOM is as follows:
 
-| part                              | qty     | cost (ea) | source                                                                                                        |
-|-----------------------------------|---------|-----------|---------------------------------------------------------------------------------------------------------------|
-| Pi 5 1GB                          | 1/field | 45.00     | [PiShop](https://www.pishop.us/product/raspberry-pi-5-1gb/)                                                   |
-| Pi 5 PoE HAT                      | 1/field | 20.95     | [PiShop](https://www.pishop.us/product/poe-hat-g-compatible-with-raspberry-pi-5-cm5-5v-5a-output-802-3af-at/) |
-| wide angle CSI camera             | 2/field | 30.00     | [Amazon](https://www.amazon.com/dp/B0C5D97DRJ)                                                                |
-| RPi active cooler                 | 1/field | 5.00      | [DigiKey](https://www.digikey.com/en/products/detail/raspberry-pi/SC1148/21658255)                            |
-| USB microphone                    | 1/field | 8.99      | [Amazon](https://a.co/d/05wimx7k)                                                                             |
-| NVMe HAT                          | 1/field | 11.12     | [Amazon](https://a.co/d/0exWcgS4)                                                                             |
-| NVMe SSD                          | 1/field | 26.39     | [Amazon](https://a.co/d/00IxWbQR)                                                                             |
-| 100ft ethernet cable              | 1/field | 21.99     | [Amazon](https://a.co/d/095YrWB3)                                                                             |
-| 2.7m tripod                       | 1/field | 28.99     | [Amazon](https://a.co/d/0ddiRQrY)                                                                             |
-| M3x12mm cap head screw            | 4/field | 0.0587    | [McMaster](https://www.mcmaster.com/91290A500/)                                                               |
-| M3x12mm flat head screw           | 4/field | 0.0363    | [McMaster](https://www.mcmaster.com/91420A122/)                                                               |
-| M2x12mm screw                     | 8/field | 0.0587    | [McMaster](https://www.mcmaster.com/91292A834/)                                                               |
-| M2 hex nut                        | 8/field | 0.0306    | [McMaster](https://www.mcmaster.com/90591A265/)                                                               |
-| M2 washer                         | 8/field | 0.0272    | [McMaster](https://www.mcmaster.com/93475A195/)                                                               |
-| 1/4"-#20 heat-set threaded insert | 1/field | 0.25      | [Amazon](https://a.co/d/0e3IGgWV)                                                                             |
-| M3 heat-set threaded insert       | 1/field | 0.0699    | [Amazon](https://a.co/d/0cErWww3)                                                                             |
-| printed enclosure parts           | 1/field | 3.00      | 3dp, ~125g                                                                                                    |
-| 8-port 120W PoE Switch            | 1       | 39.99     | [Amazon](https://a.co/d/02OrRrvX)                                                                             |
+| part                              | qty (per field) | cost (ea) |  total | source     |
+|-----------------------------------+-----------------+-----------+--------+------------|
+| Pi 5 1GB                          |               1 |     45.00 |  45.00 | [[https://www.pishop.us/product/raspberry-pi-5-1gb/][PiShop]]     |
+| Pi 5 PoE HAT                      |               1 |     20.95 |  20.95 | [[https://www.pishop.us/product/poe-hat-g-compatible-with-raspberry-pi-5-cm5-5v-5a-output-802-3af-at/][PiShop]]     |
+| wide angle CSI camera             |               2 |     30.00 |  60.00 | [[https://www.amazon.com/dp/B0C5D97DRJ][Amazon]]     |
+| RPi active cooler                 |               1 |      5.00 |   5.00 | [[https://www.digikey.com/en/products/detail/raspberry-pi/SC1148/21658255][DigiKey]]    |
+| USB microphone                    |               1 |      8.99 |   8.99 | [[https://a.co/d/05wimx7k][Amazon]]     |
+| NVMe HAT                          |               1 |     11.12 |  11.12 | [[https://a.co/d/0exWcgS4][Amazon]]     |
+| NVMe SSD                          |               1 |     26.39 |  26.39 | [[https://a.co/d/00IxWbQR][Amazon]]     |
+| 100ft ethernet cable              |               1 |     21.99 |  21.99 | [[https://a.co/d/095YrWB3][Amazon]]     |
+| 2.7m tripod                       |               1 |     28.99 |  28.99 | [[https://a.co/d/0ddiRQrY][Amazon]]     |
+| M3x12mm cap head screw            |               4 |    0.0587 |   0.23 | [[https://www.mcmaster.com/91290A500/][McMaster]]   |
+| M3x12mm flat head screw           |               4 |    0.0363 |   0.15 | [[https://www.mcmaster.com/91420A122/][McMaster]]   |
+| M2x12mm screw                     |               8 |    0.0587 |   0.47 | [[https://www.mcmaster.com/91292A834/][McMaster]]   |
+| M2 hex nut                        |               8 |    0.0306 |   0.24 | [[https://www.mcmaster.com/90591A265/][McMaster]]   |
+| M2 washer                         |               8 |    0.0272 |   0.22 | [[https://www.mcmaster.com/93475A195/][McMaster]]   |
+| 1/4"-#20 heat-set threaded insert |               1 |      0.25 |   0.25 | [[https://a.co/d/0e3IGgWV][Amazon]]     |
+| M3 heat-set threaded insert       |               1 |    0.0699 |   0.07 | [[https://a.co/d/0cErWww3][Amazon]]     |
+| printed enclosure parts           |               1 |      3.00 |   3.00 | 3dp, ~125g |
+|-----------------------------------+-----------------+-----------+--------+------------|
+| total                             |                 |           | 233.06 |            |
+#+TBLFM: $4=$2*$3;%.2f::@>$4=vsum(@I..@II);%.2f
 
-CAD for printed components coming soon. These are all the prices 
+CAD for printed components coming soon. These are all the prices
 that I bought the parts at; they may have changed since.
 
-This gives a theoretical BOM cost of $233.06 per field, plus the
-$39.99 PoE switch. This is technically under budget; it doesn't
-include taxes or shipping and assumes fasteners have no MOQ, but
-that's close enough for me.
+This BOM is technically under budget. It doesn't include taxes or
+shipping and assumes fasteners have no MOQ, but that's close enough
+for me. You also need equipment for the base station, which isn't
+included in the BOM: you need a computer, a PoE switch, a way to
+connect them with sufficient bandwidth, and a way to power all of
+this. For me this comes out to around $100 of networking equipment,
+but ymmv depending on what you have on hand.
 
-The stated budget *was* set kind of arbitrarily, but having a goal makes 
+The stated budget /was/ set kind of arbitrarily, but having a goal makes
 sure scope and cost creep don't get the best of me.
 
-
-### High-Level `csw` logic
-
+*** High-Level =csw= logic
 1. wait for base station to connect. it will be available on a known
    domain.
 2. make a request to the base station to register this camera.
    - send ID info, camera calibration, sync time with base station.
 3. start the [low-res] stream. 1536×864 @ 30fps is typical. mjpg, low
-   jpg quality. 
+   jpg quality.
 4. poll at 1hz for match/point status on this field.
 
 When a match is going, start recording timestamped frames to an
@@ -172,14 +175,14 @@ Each point gets uploaded to the base station once it ends, while the
 match goes on recording. Once the match ends and the base station
 confirms receipt of all of it, the files are deleted from the camera.
 
-### `bsw` logic
+*** =bsw= logic
+=bsw= will:
 
-`bsw` will:
-- poll Arctos for match data and relay it to the cameras 
+- poll Arctos for match data and relay it to the cameras
 - present a UI for:
-    - calibrating the cameras
-    - viewing the streams
-    - mapping cameras to fields on Arctos
+  - calibrating the cameras
+  - viewing the streams
+  - mapping cameras to fields on Arctos
 - optionally stream the low-quality live stream over rtmp
 - receive match video clips and upload them to a server. This will
   either happen as soon as they are received, or at a later time (ie,
@@ -187,16 +190,15 @@ confirms receipt of all of it, the files are deleted from the camera.
   day).
 
 The other key feature is panorama stitching. There are two
-operating modes: local and cloud stitching. For local stitching, `bsw`
-stitches the low-quality streams live before streaming them, and stitches 
-the video clips before uploading directly to Arctos. For cloud stitching 
+operating modes: local and cloud stitching. For local stitching, =bsw=
+stitches the low-quality streams live before streaming them, and stitches
+the video clips before uploading directly to Arctos. For cloud stitching
 mode, a separate server handles the heavy compute task of stitching and
 concatenating all the videos. This helps when the base station has no GPU,
-but also when the base station must not consume a ton of power (for 
+but also when the base station must not consume a ton of power (for
 example, if the system is powered by a portable battery)
 
-### Algorithms
-
+*** Algorithms
 Okay so there's all the plumbing but there are also some nontrivial
 algorithms to get this stitching to work. I'm totally stealing all
 this from the 106a labs that Kush developed this semester plus cs180
@@ -212,7 +214,7 @@ Anyway. here's what happens live as we stitch:
      newton's method) bc opencv was so ass??
 2. Reproject onto a single cylindrical image "plane"
 3. stitch the two sides together along a seam in the middle of the
-   overlap. Use multiresolution blending as described by [Burt and Adelson, 1983](https://www.cs.princeton.edu/courses/archive/fall05/cos429/papers/burt_adelson.pdf).
+   overlap. Use multiresolution blending as described by [[https://www.cs.princeton.edu/courses/archive/fall05/cos429/papers/burt_adelson.pdf][Burt and Adelson, 1983]].
 
 In order to figure out the cameras' orientations relative to each
 other, there's also a whole cailbration procedure:
@@ -224,47 +226,46 @@ other, there's also a whole cailbration procedure:
    length from the checkerboard calibration, but that's okay because
    this lets us ensure that they actually match correctly. if the
    scale was off by even just a little it looked really bad)
-   
+
 Yay!
 
-And through the magic of `claude-opus-5-5-xhigh`, I can convert my
+And through the magic of =claude-opus-5-5-xhigh=, I can convert my
 horribly non-performant python code from lab into beautiful
 GPU-optimized Rust! How wonderful!
 
+the aforementioned poweruser has written the rest of this document:
 
-## Usage & Details
-
+** Usage & Details
 The workspace has these crates:
 
-- `protocol`: the types and HTTP API shared by the cameras and the base
+- =protocol=: the types and HTTP API shared by the cameras and the base
   station.
-- `arctos`: the Arctos API client.
-- `stitching`: rendering recordings and stitching live previews on the
-  GPU, shared by `bsw` and `ssw`.
-- `calibration`: fitting lenses to pictures of a chessboard and aligning
-  a rig's cameras from what they both see (OpenCV), for `bsw`.
-- `csw`: the camera software. Linux/libcamera only, so it is
+- =arctos=: the Arctos API client.
+- =stitching=: rendering recordings and stitching live previews on the
+  GPU, shared by =bsw= and =ssw=.
+- =calibration=: fitting lenses to pictures of a chessboard and aligning
+  a rig's cameras from what they both see (OpenCV), for =bsw=.
+- =csw=: the camera software. Linux/libcamera only, so it is
   cross-compiled for the Pi in Docker (see Packaging) and is not a
   default workspace member.
-- `bsw`: the base station desktop app (Dioxus). Building it needs the
-  OpenCV development files and libclang (`libopencv-dev libclang-dev` on
-  Ubuntu). Running it from source needs `ffmpeg` on the `PATH` (the
+- =bsw=: the base station desktop app (Dioxus). Building it needs the
+  OpenCV development files and libclang (=libopencv-dev libclang-dev= on
+  Ubuntu). Running it from source needs =ffmpeg= on the =PATH= (the
   packages bring their own, next to the executable) and a GPU when
   stitching locally.
-- `ssw`: the cloud stitching server, run as a Docker container on a GPU
-  server (see `ssw/Dockerfile`) or on Modal (see `ssw/app.py`).
+- =ssw=: the cloud stitching server, run as a Docker container on a GPU
+  server (see =ssw/Dockerfile=) or on Modal (see =ssw/app.py=).
 
-```sh
+#+begin_src sh
 just bsw          # run the base station
 just deploy-csw   # install the camera software's package on the Pi (ssh host `ar-sn1`)
 just csw-logs     # follow its logs
 just ssw-image    # build the cloud stitching server's Docker image
 just ssw-serve    # run it on Modal, rebuilding as the code changes
 just ssw-deploy   # deploy it on Modal
-```
+#+end_src
 
-### The camera network
-
+*** The camera network
 The cameras and the base station share a wired network with no router:
 every device gives itself a self-assigned (link-local, 169.254.x.x)
 address. Cameras find the base station by broadcasting on UDP port 7701
@@ -295,21 +296,22 @@ previews, so it slows down while they are being stitched. The recording
 is deleted from the base station only once the video is on Arctos. Each camera's
 stitched live preview can be live streamed, as chosen in its box:
 
-- **RTMP** restreams it to a server such as YouTube Live's: enter the
+- *RTMP* restreams it to a server such as YouTube Live's: enter the
   server's URL and the stream key it gives you.
-- **Virtual camera** shows it on the base station as a camera, for
+
+- *Virtual camera* shows it on the base station as a camera, for
   programs such as OBS, and its sound as an audio device named
-  `Arctos-<camera>` (record its monitor). It is stitched on the base
+  =<camera>= (record its monitor). It is stitched on the base
   station even when stitching in the cloud. Virtual cameras are
   v4l2loopback devices, so this is Linux only; make some once with, e.g.,
 
-  ```sh
+  #+begin_src sh
   sudo apt install v4l2loopback-dkms
   sudo modprobe v4l2loopback devices=4 video_nr=20,21,22,23 exclusive_caps=1 \
     card_label="Arctos 1","Arctos 2","Arctos 3","Arctos 4"
-  ```
+  #+end_src
 
-  (add the options to `/etc/modprobe.d/` to keep them across restarts;
+  (add the options to =/etc/modprobe.d/= to keep them across restarts;
   other programs' loopback devices, such as a phone webcam's, need their
   own labels there too), then choose one in the camera's box.
 
@@ -319,7 +321,7 @@ otherwise its box shows the last preview, and Request preview has it
 send a new one. Test mic has the camera send its audio for the test, and
 the mic box turns red while the camera can't capture the microphone.
 
-**Stream only** in a camera's box has it record no matches and instead
+*Stream only* in a camera's box has it record no matches and instead
 stream every frame at full resolution (2304 by 1296 a side, 56 fps) all
 the time, about 550 Mbps at the default quality: within a camera's
 gigabit link, but two such cameras fill a gigabit base station port.
@@ -333,23 +335,23 @@ and its previews pause for a moment while it does.
 
 Under Resource Usage in the Settings:
 
-- **Stitch later** keeps recordings on the base station until you stitch
+- *Stitch later* keeps recordings on the base station until you stitch
   them (or send them to the cloud server) from the Jobs pane.
-- **Upload later** keeps stitched videos until you upload them from the
+- *Upload later* keeps stitched videos until you upload them from the
   Jobs pane.
 
 The cloud server uploads what it stitches, so when stitching in the cloud
-the two are one option, **Stitch and upload later**.
+the two are one option, *Stitch and upload later*.
 
-Under Recordings, **JPEG quality** is how finely the cameras compress the
+Under Recordings, *JPEG quality* is how finely the cameras compress the
 frames they record (higher takes more of their CPU, so they may drop
-frames, and makes bigger uploads), and **Video quality** is how finely
-stitched videos are compressed, wherever they are stitched. **Before
-points** and **After points** are how much of what happens around each
-point the videos include. The cameras hold every frame for **Camera
-buffer** before keeping or discarding it, so it has to be longer than
+frames, and makes bigger uploads), and *Video quality* is how finely
+stitched videos are compressed, wherever they are stitched. *Before
+points* and *After points* are how much of what happens around each
+point the videos include. The cameras hold every frame for *Camera
+buffer* before keeping or discarding it, so it has to be longer than
 Before points by however long Arctos takes to tell them a point has
-started (each camera's **Point delay** in Performance: the base station
+started (each camera's *Point delay* in Performance: the base station
 reads the scoreboard twice a second, keeps its clock matched to Arctos's
 the way referees' phones do, and hands a new point to the cameras at once);
 a longer one
@@ -367,49 +369,86 @@ else.
 The scoreboard overlay is drawn onto the stitched videos and live
 previews wherever they are stitched. Recordings use Arctos's renderings
 of each state of the match's scoreboard; live previews use screenshots
-of the live scoreboard page taken by a headless browser: `$CHROMIUM` if
+of the live scoreboard page taken by a headless browser: =$CHROMIUM= if
 set, otherwise an installed Chrome, Chromium or Edge, otherwise Chrome's
 headless shell, which bsw downloads the first time it needs it. Snap
 installs (Ubuntu's Chromium) are passed over for the download. Extra
-browser flags go in `$CHROMIUM_FLAGS`.
+browser flags go in =$CHROMIUM_FLAGS=.
 
-bsw and ssw talk to <https://events.californiajugger.org> unless these
+bsw and ssw talk to [[https://events.californiajugger.org]] unless these
 are set:
 
-| Variable | Meaning |
-|---|---|
-| `ARCTOS_URL` | Another Arctos server, e.g. `http://127.0.0.1:5000` |
-| `ARCTOS_CF_ACCESS_CLIENT_ID` | Cloudflare Access service token id, for servers behind Cloudflare One |
-| `ARCTOS_CF_ACCESS_CLIENT_SECRET` | ... and its secret |
-| `ARCTOS_CLIENT_ID` | bsw's OAuth client id on that server (defaults to the one it was built with) |
+| Variable                         | Meaning                                                                      |
+|----------------------------------+------------------------------------------------------------------------------|
+| =ARCTOS_URL=                     | Another Arctos server, e.g. =http://127.0.0.1:5000=                          |
+| =ARCTOS_CF_ACCESS_CLIENT_ID=     | Cloudflare Access service token id, for servers behind Cloudflare One        |
+| =ARCTOS_CF_ACCESS_CLIENT_SECRET= | ... and its secret                                                           |
+| =ARCTOS_CLIENT_ID=               | bsw's OAuth client id on that server (defaults to the one it was built with) |
 
 To sign in, bsw must be registered on the Arctos server (Developers,
 then "Your apps") as a public app with the redirect URI
-`http://127.0.0.1/callback`. Build it with `ARCTOS_CLIENT_ID` set to the
+=http://127.0.0.1/callback=. Build it with =ARCTOS_CLIENT_ID= set to the
 app's client id to make that the default.
 
-### Cloud stitching
+*** Recording without a base station
+A camera that has had no base station for two minutes (or since it
+started) hosts an open Wi-Fi network named for the camera (=ar-<serial>=). Phones
+joining it show the camera's page as the network's sign-in page; it is
+also at =http://192.168.73.1/=, and on the wired network at the camera's
+own address. The page has:
 
+- the cameras' previews (half size, up to 14 fps; fewer when the Wi-Fi
+  can't carry that many, so the controls stay quick);
+- Start recording, then Pause and Resume, and Stop, which ends the
+  recording (a session). Each stretch between starting or resuming and
+  pausing or stopping is kept with the usual margins around it, so a
+  pause shorter than both margins together records straight through; the
+  exact times are kept regardless;
+- the camera's free disk space and how its clock was set;
+- a warning when the page can't hear the camera, which greys out what it
+  last heard and the controls until it reconnects, and one when the
+  camera restarted during a recording, which ends that recording;
+- Recordings, listing each session's date, time recorded and size, to
+  download (a tar archive of the camera's files, the manifest, and
+  =session.json= with every start, pause, resume and stop and the clock
+  readings) or delete. A sign-in page shown by itself can't download;
+  open the page's address in the browser for that.
+
+One device controls the camera at a time. Another opening the page is
+asked to take control. The device taking control has the camera
+set its clock to Arctos's, as the device reads it over its own
+connection, or else to the device's own (unless recording, when the
+camera's clock is not stepped). Arctos's =/_api/server-time= must allow
+other sites (send =Access-Control-Allow-Origin=) for the page to read it;
+until then the camera takes the device's time, which phones keep within a
+fraction of a second.
+
+While a session is open the camera doesn't connect to a base station,
+and while one is connected no session can start. Sessions stay on the
+camera until deleted; base stations don't upload them. The network goes
+down once a base station is back and no session is open.
+
+*** Cloud stitching
 Run ssw on a host with an NVIDIA GPU and the NVIDIA Container Toolkit:
 
-```sh
+#+begin_src sh
 SSW_TOKEN=<secret> docker compose -f ssw/compose.yaml up -d --build
-```
+#+end_src
 
-To run it on Modal, create a secret named `ssw` with `SSW_TOKEN` and,
-when you need them, the `ARCTOS_*` variables from the table above:
+To run it on Modal, create a secret named =ssw= with =SSW_TOKEN= and,
+when you need them, the =ARCTOS_*= variables from the table above:
 
-```sh
+#+begin_src sh
 just ssw-deploy
-```
+#+end_src
 
-`just ssw-serve` is that deployment with a temporary URL, rebuilt as the
-code changes. Either command prints an `https://….modal.run` URL. The
+=just ssw-serve= is that deployment with a temporary URL, rebuilt as the
+code changes. Either command prints an =https://….modal.run= URL. The
 server is one L4 and scales to zero after 20 idle minutes.
 A live preview or an upload keeps it running.
 
 Then, in bsw's Settings, choose "In the cloud" and enter the server URL
-(`http://<host>:7800`, `https://` behind a TLS proxy, or the Modal URL)
+(=http://<host>:7800=, =https://= behind a TLS proxy, or the Modal URL)
 and the token.
 Recordings go up in chunks of at most 64 MiB, so the server can sit
 behind Cloudflare's proxy or a Cloudflare Tunnel, which reject request
@@ -421,25 +460,24 @@ forwarded to the server too, which stitches them and restreams them to
 the camera's RTMP URL. Nothing on the server needs to persist; bsw sends
 again any job the server has lost.
 
-### Calibration and cooling
-
+*** Calibration and cooling
 A camera sends the base station the calibration at
-`/etc/csw/calibration.json` on the Pi (a `stitching::geometry::Calibration`
-at the recording resolution); `deploy/calibration.json` holds the lenses'
+=/etc/csw/calibration.json= on the Pi (a =stitching::geometry::Calibration=
+at the recording resolution); =deploy/calibration.json= holds the lenses'
 nominal values and the cameras' nominal mount.
 
-To calibrate a camera from the base station, press Calibration… on the
+To calibrate a camera from the base station, press Calibration... on the
 camera. Its window walks through
 focusing the lenses, fitting each lens to pictures of a chessboard,
 entering how the cameras are mounted, aligning them from what they both
 see, and choosing the view and blend. What it saves overrides the
-calibration at `/etc/csw/calibration.json`, and is sent to the cloud
+calibration at =/etc/csw/calibration.json=, and is sent to the cloud
 server along with live previews and recordings.
 
 The camera keeps this setup, along with its swapped sides, microphone,
-lens positions and output shape, in `/var/lib/csw/setup.json`, so any
+lens positions and output shape, in =/var/lib/csw/setup.json=, so any
 base station it connects to stitches it the same way. When a camera
-connects, its setup replaces the base station's copy in `settings.json`;
+connects, its setup replaces the base station's copy in =settings.json=;
 a camera that keeps none is given the base station's copy. Each base
 station keeps its own field, stream server and stream key for a camera,
 and the chessboard pictures and alignment its Calibration window starts
@@ -457,26 +495,25 @@ The Pi needs active cooling: once it throttles, the ISP can't keep up
 with two cameras at 56 fps and frames are dropped. csw logs each
 camera's frame rate and dropped frames every 30 s.
 
-### Packaging
-
+*** Packaging
 Everything is built on Linux in Docker except the Mac app: Apple's SDK
-may only be used on Apple hardware, so `deploy/macos/bundle.sh` runs on
+may only be used on Apple hardware, so =deploy/macos/bundle.sh= runs on
 a Mac, Intel or Apple Silicon, and builds one app for both (it needs
 Xcode's command line tools, Rust, CMake and NASM). The base station
 builds take the client id of bsw's app on
-Arctos (see above), which the app signs in with unless `ARCTOS_CLIENT_ID`
+Arctos (see above), which the app signs in with unless =ARCTOS_CLIENT_ID=
 is set when it runs.
 
-```sh
+#+begin_src sh
 just package-linux <client id>    # target/package/arctos-recorder_<version>_amd64.deb
 just package-windows <client id>  # target/package/arctos-recorder-<version>-setup.exe
 just package-macos <client id>    # target/package/ArctosRecorder-<version>.dmg (on the Mac)
 just package-csw                  # target/package/arctos-recorder-camera_<version>_arm64.deb
 just pi-image                     # target/package/arctos-recorder-camera-<version>.img.xz
-```
+#+end_src
 
 - The Ubuntu package is built on Ubuntu 22.04 and installs on 22.04 and
-  later: `sudo apt install ./arctos-recorder_<version>_amd64.deb`.
+  later: =sudo apt install ./arctos-recorder_<version>_amd64.deb=.
 - The Windows installer uses the WebView2 runtime that comes with
   Windows 10 and 11.
 - The Mac app is signed ad hoc rather than with a developer
@@ -484,35 +521,32 @@ just pi-image                     # target/package/arctos-recorder-camera-<versi
   Security > Open Anyway) and to allow local network access, again
   after each update.
 
-The base station packages link OpenCV statically (`deploy/opencv.sh`)
+The base station packages link OpenCV statically (=deploy/opencv.sh=)
 and bring their own ffmpeg: 8.1 on Linux and Windows, since ffmpeg 9's
 NVENC needs NVIDIA's 610 driver or later.
 
-### Camera image
-
-`just pi-image` writes Raspberry Pi OS Lite (trixie) for a Pi 5 with the
-camera software. Write it to the SD card with `xzcat <image> | sudo dd
-of=/dev/<card> bs=4M`, or with Raspberry Pi Imager's "Use custom"
+*** Camera image
+=just pi-image= writes Raspberry Pi OS Lite (trixie) for a Pi 5 with the
+camera software. Write it to the SD card with =xzcat <image> | sudo dd of=/dev/<card> bs=4M=, or with Raspberry Pi Imager's "Use custom"
 without OS customisation, which would replace the image's first-boot
 setup. On its first boot a camera:
 
-- names itself `ar-` and the last six hex digits of its serial number;
+- names itself =ar-= and the last six hex digits of its serial number;
   the base station knows the camera by this name;
 - gives its Ethernet port a self-assigned address;
-- turns on SSH for the user `ar`, with the password `ar` (or
-  `CAMERA_PASSWORD` when the image was written): `ssh
-  ar@ar-<serial>.local`;
+- turns on SSH for the user =ar=, with the password =ar= (or
+  =CAMERA_PASSWORD= when the image was written): =ssh ar@ar-<serial>.local=;
 - installs the camera software with the nominal calibration.
 
 Wi-Fi and Bluetooth are turned off, and the two cameras are set up as
 imx708 sensors on the Pi's two camera ports rather than auto-detected. To
-update a camera's software, `just deploy-csw ar@ar-<serial>.local`.
+update a camera's software, =just deploy-csw ar@ar-<serial>.local=.
 
 Raspberry Pi changes libcamera's ABI without changing its soname, so the
 camera software is built against the image's very libcamera, and its
 package won't install alongside another. Moving to a newer Raspberry Pi
-OS means changing the release in `deploy/pi/image.sh` and the libcamera
-version and checksums in `deploy/pi/Dockerfile` together. The package
+OS means changing the release in =deploy/pi/image.sh= and the libcamera
+version and checksums in =deploy/pi/Dockerfile= together. The package
 carries that libcamera's tuning for the cameras with temporal denoise
 taken out, as it costs the ISP more memory bandwidth than two cameras
-leave (see `deploy/pi/package.sh`).
+leave (see =deploy/pi/package.sh=).
