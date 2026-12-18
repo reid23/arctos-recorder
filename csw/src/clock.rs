@@ -1,5 +1,7 @@
 //! Maps this Pi's `CLOCK_BOOTTIME` (the clock libcamera stamps frames with)
-//! onto the base station's clock, and sets the Pi's system clock from it.
+//! onto the base station's clock (or, without one, the controlling device's
+//! or Arctos's; see [`crate::standalone`]), and sets the Pi's system clock
+//! from it.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -20,6 +22,18 @@ impl Clock {
         // SAFETY: `ts` is a valid out-pointer and CLOCK_BOOTTIME always exists on Linux.
         unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
         ts.tv_sec * 1_000_000 + ts.tv_nsec / 1_000
+    }
+
+    /// Follows the system clock, until the base station's or a controlling
+    /// device's is known.
+    pub fn follow_system_clock(&self) {
+        let mut system = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `system` is a valid out-pointer and CLOCK_REALTIME always exists.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut system) };
+        self.set_offset(system.tv_sec * 1_000_000 + system.tv_nsec / 1_000 - Self::boottime_micros());
     }
 
     pub fn set_offset(&self, micros: i64) {

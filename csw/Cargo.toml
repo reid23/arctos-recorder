@@ -10,6 +10,9 @@ publish.workspace = true
 protocol.workspace = true
 alsa = "0.12"
 anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 crossbeam-channel = "0.5"
 futures-util.workspace = true

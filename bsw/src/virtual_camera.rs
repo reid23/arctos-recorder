@@ -65,7 +65,7 @@ impl AudioSink {
             "load-module",
             "module-null-sink",
             &format!("sink_name={name}"),
-            &format!("sink_properties=device.description=Arctos-{camera}"),
+            &format!("sink_properties=device.description={camera}"),
         ])
         .await?;
         Ok(AudioSink {

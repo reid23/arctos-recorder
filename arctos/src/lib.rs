@@ -28,7 +28,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 pub use auth::{REDIRECT_PATH, TokenSource, Tokens, User};
 
-const DEFAULT_URL: &str = "https://events.californiajugger.org";
 /// Probes of Arctos's server time per clock measurement, as its own clients
 /// make.
 const CLOCK_PROBES: usize = 5;
@@ -75,7 +74,7 @@ pub struct Arctos {
 impl Arctos {
     pub fn from_env() -> Result<Self> {
         let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
-        let url = var("ARCTOS_URL").unwrap_or_else(|| DEFAULT_URL.into());
+        let url = var("ARCTOS_URL").unwrap_or_else(|| protocol::ARCTOS_URL.into());
         let mut headers = HeaderMap::new();
         for (header, name) in [
             ("CF-Access-Client-Id", "ARCTOS_CF_ACCESS_CLIENT_ID"),

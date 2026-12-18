@@ -20,6 +20,10 @@ pub struct Inputs {
 
 pub async fn run(base: BaseStation, mut inputs: Inputs) {
     let mut registrations = base.registrations();
+    // There is nowhere to stream to before the camera first registers.
+    if registrations.changed().await.is_err() {
+        return;
+    }
     loop {
         registrations.mark_unchanged();
         tokio::select! {

@@ -125,6 +125,9 @@ pub struct AudioDevice {
     pub description: String,
 }
 
+/// The Arctos server, unless the base station is told otherwise. Cameras
+/// on their own read its clock through whoever controls them.
+pub const ARCTOS_URL: &str = "https://events.californiajugger.org";
 /// The ALSA PCM cameras capture audio from unless told otherwise.
 pub const DEFAULT_AUDIO_DEVICE: &str = "default";
 /// The JPEG quality cameras record at unless told otherwise.

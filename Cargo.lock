@@ -1039,6 +1039,9 @@ version = "0.1.0"
 dependencies = [
  "alsa",
  "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
  "clap",
  "crossbeam-channel",
  "futures-util",

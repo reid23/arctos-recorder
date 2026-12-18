@@ -164,7 +164,7 @@ fn read_memory() -> Option<Memory> {
 }
 
 /// Bytes in use on the disk holding `path`, out of what it can hold.
-fn read_disk(path: &Path) -> Option<Memory> {
+pub fn read_disk(path: &Path) -> Option<Memory> {
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: `path` is a valid C string and `disk` is written by a

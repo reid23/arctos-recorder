@@ -10,6 +10,12 @@ if [ "$1" = configure ]; then
     # Recordings are deleted once uploaded; without telling the SSD at once,
     # its free space fills with stale blocks and its writes stall.
     sed -i -E '/^\S+\s+\/\s/{/(\s|,)discard(,|\s)/!s/^(\S+\s+\/\s+\S+\s+\S+)/\1,discard/}' /etc/fstab
+    # Without a base station, the camera hosts a Wi-Fi network, which images
+    # made before then turned off. It comes on at the next boot.
+    if [ -f /boot/firmware/config.txt ]; then
+        sed -i -e 's/^# Arctos Recorder cameras use neither Wi-Fi nor Bluetooth\.$/# Arctos Recorder cameras use no Bluetooth./' \
+            -e '/^dtoverlay=disable-wifi$/d' /boot/firmware/config.txt
+    fi
     systemctl enable csw.service
     if [ -d /run/systemd/system ]; then
         mount -o remount,discard /

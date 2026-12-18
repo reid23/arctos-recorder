@@ -319,7 +319,7 @@ fn Camera(id: String) -> Element {
                 if camera.live_stream == LiveStream::VirtualCamera {
                     label { class: "stream",
                         title: "The v4l2loopback device to show this camera's stitched view on (see the README). \
-                                Its sound goes to the audio device Arctos-{id}; record its monitor.",
+                                Its sound goes to the audio device {id}; record its monitor.",
                         span { "Device" }
                         select { onchange: set_virtual_camera,
                             option { value: "", selected: camera.virtual_camera.is_none(),

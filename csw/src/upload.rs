@@ -23,6 +23,7 @@ use tokio::time::Sleep;
 
 use crate::base::BaseStation;
 use crate::recorder::{CLOSED_FILE, MANIFEST_FILE, StoredMatch, StoredSegment};
+use crate::standalone::SESSION_FILE;
 use crate::stats::{Pressure, Shortage};
 
 const RETRY: Duration = Duration::from_secs(10);
@@ -39,6 +40,10 @@ pub async fn run(
     limit: watch::Receiver<Option<u32>>,
 ) {
     let mut registrations = base.registrations();
+    // Nothing goes anywhere before the camera first registers.
+    if registrations.changed().await.is_err() {
+        return;
+    }
     let mut uploaded = HashSet::new();
     let pressure = Arc::new(Mutex::new(Pressure::new()));
     loop {
@@ -76,6 +81,10 @@ async fn upload_all(
         let Some(match_id) = dir.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
             continue;
         };
+        // Recorded without a base station; kept until deleted.
+        if tokio::fs::try_exists(dir.join(SESSION_FILE)).await? {
+            continue;
+        }
         if tokio::fs::try_exists(dir.join(MANIFEST_FILE)).await? {
             let bytes = tokio::fs::read(dir.join(MANIFEST_FILE)).await?;
             let stored: StoredMatch = serde_json::from_slice(&bytes)?;

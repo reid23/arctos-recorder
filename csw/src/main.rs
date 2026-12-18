@@ -2,23 +2,28 @@
 //!
 //! Registers with the base station, streams it the previews and audio it
 //! wants, records the play of each match on its field, and uploads each
-//! point's recording once the point is over.
+//! point's recording once the point is over. Without a base station, it
+//! hosts a Wi-Fi network and a web page to record from (see [`standalone`]).
 
+mod archive;
 mod audio;
 mod base;
 mod camera;
 mod clock;
 mod discovery;
 mod dma;
+mod hotspot;
 mod pairing;
 mod preview;
 mod recorder;
 mod setup;
+mod standalone;
 mod stats;
 mod upload;
+mod web;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -36,6 +41,8 @@ use crate::base::BaseStation;
 use crate::clock::Clock;
 use crate::recorder::{Input, Recorder};
 use crate::setup::KeptSetup;
+use crate::standalone::{SessionState, Standalone};
+use crate::web::Web;
 use crate::stats::{FrameCounters, Reporter};
 
 const SOFTWARE_ID_FILE: &str = "/usr/share/csw/software-id";
@@ -54,6 +61,8 @@ const REDISCOVER_AFTER: Duration = Duration::from_secs(15);
 const LIVE_AUDIO_BUFFER: usize = 50;
 /// Half a second of live messages at the in-match rate.
 const LIVE_VIDEO_BUFFER: usize = (rig::FPS / 2) as usize;
+/// Previews held for the camera's web page while it catches up.
+const WEB_PREVIEW_BACKLOG: usize = 4;
 /// Bounds encoded frames waiting for the recorder to about one second.
 const RECORDER_INPUTS: usize = 128;
 
@@ -101,16 +110,7 @@ async fn main() -> Result<()> {
     let discover = args.base_url.is_none();
     let base = BaseStation::new(args.base_url.unwrap_or_default(), camera);
     let clock = Arc::new(Clock::default());
-    connect(
-        &base,
-        discover,
-        &clock,
-        &calibration,
-        software_id.as_deref(),
-        setup.current(),
-        true,
-    )
-    .await;
+    clock.follow_system_clock();
 
     let recordings = args.data_dir.join("recordings");
     std::fs::create_dir_all(&recordings)?;
@@ -123,6 +123,9 @@ async fn main() -> Result<()> {
     let (buffer, buffer_rx) = watch::channel(DEFAULT_BUFFER);
     let (open_match, open_match_rx) = watch::channel(None);
     let (upload_megabits, upload_megabits_rx) = watch::channel(None);
+    let (web_previews, web_previews_rx) = watch::channel(false);
+    let web_frames = tokio::sync::broadcast::Sender::new(WEB_PREVIEW_BACKLOG);
+    let (base_connected, base_connected_rx) = watch::channel(false);
     let (live, live_rx) = watch::channel(LiveMedia::default());
     Recorder {
         root: recordings.clone(),
@@ -165,6 +168,8 @@ async fn main() -> Result<()> {
             autofocus,
             frames: inputs.clone(),
             previews,
+            web_previews: web_previews_rx,
+            web_frames: web_frames.clone(),
             counters: counters.clone(),
         },
     );
@@ -178,10 +183,35 @@ async fn main() -> Result<()> {
     tokio::spawn(stats::log_load());
     tokio::spawn(upload::run(
         base.clone(),
-        recordings,
+        recordings.clone(),
         uploads,
         upload_megabits_rx,
     ));
+    let standalone = Arc::new(Standalone {
+        root: recordings,
+        data_dir: args.data_dir.clone(),
+        camera: base.camera().to_owned(),
+        software_id: software_id.clone(),
+        calibration: calibration.clone(),
+        clock: clock.clone(),
+        recorder: inputs.clone(),
+        recording: recording.clone(),
+        base_connected: base_connected_rx.clone(),
+        busy: watch::Sender::new(false),
+        open: Mutex::default(),
+        interrupted: Mutex::default(),
+        last_reading: Mutex::default(),
+    });
+    let newest = standalone.sessions().ok().and_then(|sessions| sessions.into_iter().next());
+    *standalone.interrupted.lock().unwrap() = newest.filter(|session| session.state == SessionState::Interrupted);
+    let busy = standalone.busy.subscribe();
+    tokio::spawn(hotspot::run(base.camera().to_owned(), base_connected_rx, busy.clone()));
+    let web = Arc::new(Web::new(standalone, web_previews, web_frames));
+    tokio::spawn(async move {
+        if let Err(e) = web.serve().await {
+            tracing::error!("serving the camera's page: {e:#}");
+        }
+    });
 
     let controlled = Controlled {
         recorder: inputs,
@@ -197,17 +227,17 @@ async fn main() -> Result<()> {
         recording,
     };
     let reporter = Reporter::new(counters, autofocus_rx, open_match_rx, capturing_audio, recordings_dir);
-    follow_instructions(
-        &base,
+    let connection = Connection {
+        base: &base,
         discover,
-        &clock,
-        &calibration,
-        software_id,
-        setup,
-        controlled,
-        reporter,
-    )
-    .await
+        clock: &clock,
+        calibration: &calibration,
+        software_id: software_id.as_deref(),
+        busy,
+        connected: base_connected,
+    };
+    connection.connect(setup.current(), true).await;
+    follow_instructions(connection, setup, controlled, reporter).await
 }
 
 /// What the base station's instructions control.
@@ -226,44 +256,65 @@ struct Controlled {
     recording: Arc<AtomicBool>,
 }
 
-/// Syncs clocks and registers, retrying until the base station is reachable.
-async fn connect(
-    base: &BaseStation,
+/// How the camera reaches the base station.
+struct Connection<'a> {
+    base: &'a BaseStation,
     discover: bool,
-    clock: &Clock,
-    calibration: &serde_json::Value,
-    software_id: Option<&str>,
-    setup: Option<&serde_json::Value>,
-    sync_clock: bool,
-) {
-    loop {
-        let attempt = async {
-            if discover {
-                base.set_url(discovery::base_station_url().await?);
+    clock: &'a Clock,
+    calibration: &'a serde_json::Value,
+    software_id: Option<&'a str>,
+    /// Set while a session recorded without a base station is open, which
+    /// keeps the camera from connecting.
+    busy: watch::Receiver<bool>,
+    connected: watch::Sender<bool>,
+}
+
+impl Connection<'_> {
+    /// Syncs clocks and registers, retrying until the base station is
+    /// reachable and no session recorded without one is open.
+    async fn connect(&self, setup: Option<&serde_json::Value>, sync_clock: bool) {
+        let Connection { base, discover, clock, calibration, software_id, .. } = *self;
+        self.connected.send_replace(false);
+        let mut busy = self.busy.clone();
+        loop {
+            if *busy.borrow_and_update() {
+                tracing::info!("waiting for the recording made without a base station to stop");
+                while *busy.borrow_and_update() {
+                    if busy.changed().await.is_err() {
+                        return;
+                    }
+                }
             }
-            if sync_clock {
-                base.sync_clock(clock).await?;
-            }
-            base.register(&Registration {
-                software_id: software_id.map(str::to_owned),
-                calibration: calibration.clone(),
-                setup: setup.cloned(),
-                audio_devices: audio::devices(),
-            })
-            .await
-        };
-        match attempt.await {
-            Ok(()) => {
-                tracing::info!(
-                    "registered with the base station at {} as {}",
-                    base.url(),
-                    base.camera()
-                );
-                return;
-            }
-            Err(e) => {
-                tracing::warn!("waiting for the base station: {e:#}");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            let attempt = async {
+                if discover {
+                    base.set_url(discovery::base_station_url().await?);
+                }
+                if sync_clock {
+                    base.sync_clock(clock).await?;
+                }
+                anyhow::ensure!(!*self.busy.borrow(), "a recording made without a base station started");
+                base.register(&Registration {
+                    software_id: software_id.map(str::to_owned),
+                    calibration: calibration.clone(),
+                    setup: setup.cloned(),
+                    audio_devices: audio::devices(),
+                })
+                .await
+            };
+            match attempt.await {
+                Ok(()) => {
+                    tracing::info!(
+                        "registered with the base station at {} as {}",
+                        base.url(),
+                        base.camera()
+                    );
+                    self.connected.send_replace(true);
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("waiting for the base station: {e:#}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
         }
     }
@@ -276,15 +327,12 @@ async fn connect(
 /// The clock is not stepped while a match is recording, so a correction
 /// cannot reorder that match's frames.
 async fn follow_instructions(
-    base: &BaseStation,
-    discover: bool,
-    clock: &Clock,
-    calibration: &serde_json::Value,
-    software_id: Option<String>,
+    connection: Connection<'_>,
     mut setup: KeptSetup,
     controlled: Controlled,
     mut reporter: Reporter,
 ) -> Result<()> {
+    let (base, clock) = (connection.base, connection.clock);
     let mut current = Directive::Idle;
     let mut confirmed_at = Timestamp(0);
     let mut synced = Instant::now();
@@ -340,16 +388,7 @@ async fn follow_instructions(
                         REDISCOVER_AFTER.as_secs()
                     );
                     let recording = controlled.recording.load(Ordering::Relaxed);
-                    connect(
-                        base,
-                        discover,
-                        clock,
-                        calibration,
-                        software_id.as_deref(),
-                        setup.current(),
-                        !recording,
-                    )
-                    .await;
+                    connection.connect(setup.current(), !recording).await;
                     lost_at = None;
                     if !recording {
                         synced = Instant::now();

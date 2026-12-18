@@ -8,7 +8,9 @@
 //! frames sent live are the ones nearest in time to the left camera's, so the
 //! base station can pair them. Previews are only sent while the base station
 //! streams them, or one pair when it asks. Streaming at full rate, every
-//! frame is encoded at the recording resolution and sent live.
+//! frame is encoded at the recording resolution and sent live. While the
+//! camera's own web page is watched, every fourth frame also goes there at
+//! half the previews' size.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -44,6 +46,8 @@ const RECORD_ENCODERS: usize = 4;
 /// How long autofocusing may take before the cameras still scanning count
 /// as having found nothing to focus on.
 const AUTOFOCUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// JPEG quality of the previews on the camera's own web page.
+const WEB_PREVIEW_QUALITY: i32 = 60;
 /// Frames between noticing a preview request and the earliest frame
 /// answering it, so that neither camera's frame of that moment has been
 /// passed over yet.
@@ -66,7 +70,18 @@ pub struct Outputs {
     pub autofocus: watch::Sender<Option<AutofocusOutcome>>,
     pub frames: Sender<Input>,
     pub previews: tokio::sync::mpsc::Sender<PreviewFrame<Arc<[u8]>>>,
+    /// Whether anyone is watching the camera's own web page's previews.
+    pub web_previews: watch::Receiver<bool>,
+    pub web_frames: tokio::sync::broadcast::Sender<WebPreview>,
     pub counters: Arc<FrameCounters>,
+}
+
+/// A preview for the camera's own web page: of every fourth frame, at half
+/// the previews' size.
+#[derive(Clone)]
+pub struct WebPreview {
+    pub side: Side,
+    pub jpeg: Arc<[u8]>,
 }
 
 /// Starts capturing in the background. Camera failures are unrecoverable, so
@@ -104,6 +119,8 @@ struct Job {
     record: bool,
     /// Whether the encoded frame is also sent live.
     preview: bool,
+    /// Whether a preview of it goes to the camera's web page.
+    web: bool,
 }
 
 fn capture(encoder: Arc<Encoder>) -> Result<()> {
@@ -159,6 +176,7 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
 
     let mut stats = [Stats::default(), Stats::default()];
     let mut picker = PreviewPicker::default();
+    let mut web_picker = PreviewPicker::default();
     let mut requested = RequestedPreview::default();
     let mut focuser = Focuser::default();
     // Preview sizes the cameras couldn't be set up for, which aren't tried
@@ -198,6 +216,11 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                     .flatten();
                 let answers_request = requested.answers(live.preview_requests, side, sensor_nanos, pick);
                 let preview = pick.is_some() && (live.previews || answers_request);
+                let web = complete
+                    && *encoder.outputs.web_previews.borrow()
+                    && web_picker
+                        .pick(side, request.sequence(), sensor_nanos, rig::IDLE_PREVIEW_DECIMATION)
+                        .is_some();
                 let job = Job {
                     side,
                     streams: rigs[side.index()].streams,
@@ -205,10 +228,11 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                     full,
                     record,
                     preview,
+                    web,
                 };
                 if job.full {
                     record_jobs_tx.send(job).map_err(|_| anyhow!("encoders stopped"))?;
-                } else if job.preview {
+                } else if job.preview || job.web {
                     preview_jobs[side.index()]
                         .send(job)
                         .map_err(|_| anyhow!("preview encoders stopped"))?;
@@ -683,6 +707,9 @@ impl Encoder {
         let mut compressor = Compressor::new()?;
         for job in jobs {
             let frame = self.encode_record(&mut compressor, &job)?;
+            if job.web {
+                self.encode_web(&mut compressor, &job)?;
+            }
             events
                 .send(Event::Encoded(job.side, job.request))
                 .map_err(|_| anyhow!("capture stopped"))?;
@@ -711,13 +738,20 @@ impl Encoder {
             // Previews are the live stream, so ones with newer ones waiting
             // behind them aren't worth encoding.
             for newer in jobs.try_iter() {
-                self.outputs.counters.count_preview(job.side, false);
+                if job.preview {
+                    self.outputs.counters.count_preview(job.side, false);
+                }
                 events
                     .send(Event::Encoded(job.side, job.request))
                     .map_err(|_| anyhow!("capture stopped"))?;
                 job = newer;
             }
-            self.encode_preview(&mut compressor, &job)?;
+            if job.preview {
+                self.encode_preview(&mut compressor, &job)?;
+            }
+            if job.web {
+                self.encode_web(&mut compressor, &job)?;
+            }
             events
                 .send(Event::Encoded(job.side, job.request))
                 .map_err(|_| anyhow!("capture stopped"))?;
@@ -763,6 +797,58 @@ impl Encoder {
         self.outputs.counters.count_preview(job.side, sent);
         Ok(())
     }
+
+    fn encode_web(&self, compressor: &mut Compressor, job: &Job) -> Result<()> {
+        let buffer = job
+            .request
+            .buffer(&job.streams.preview)
+            .expect("preview buffer attached");
+        let jpeg = dma::read(buffer, |planes| half_size_jpeg(compressor, planes, job.streams.preview_size))??;
+        // Nobody may be listening any more.
+        let _ = self.outputs.web_frames.send(WebPreview {
+            side: job.side,
+            jpeg: jpeg.into(),
+        });
+        Ok(())
+    }
+}
+
+/// JPEG-encodes a YUV 4:2:0 image of `width` by `height` at half the size,
+/// each pixel the average of four.
+fn half_size_jpeg(compressor: &mut Compressor, [y, u, v]: [&[u8]; 3], (width, height): (u32, u32)) -> Result<Vec<u8>> {
+    fn halve(plane: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let mut half = Vec::with_capacity(width / 2 * (height / 2));
+        for row in 0..height / 2 {
+            let top = &plane[2 * row * width..][..width];
+            let bottom = &plane[(2 * row + 1) * width..][..width];
+            for column in 0..width / 2 {
+                let sum = u16::from(top[2 * column])
+                    + u16::from(top[2 * column + 1])
+                    + u16::from(bottom[2 * column])
+                    + u16::from(bottom[2 * column + 1]);
+                half.push(((sum + 2) / 4) as u8);
+            }
+        }
+        half
+    }
+    let (width, height) = (width as usize, height as usize);
+    let (y, u, v) = (
+        halve(y, width, height),
+        halve(u, width / 2, height / 2),
+        halve(v, width / 2, height / 2),
+    );
+    compressor.set_quality(WEB_PREVIEW_QUALITY)?;
+    Ok(compressor.compress_yuv_planes_to_vec(&YuvPlanesImage {
+        y_plane: &y,
+        u_plane: &u,
+        v_plane: &v,
+        width: width / 2,
+        height: height / 2,
+        y_stride: width / 2,
+        u_stride: width / 4,
+        v_stride: width / 4,
+        subsamp: Subsamp::Sub2x2,
+    })?)
 }
 
 fn compress(

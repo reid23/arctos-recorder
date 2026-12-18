@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#584528">
+<title>Arctos camera</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="bar">
+  <div class="title"><span class="brand">Arctos</span> <span id="camera-name">camera</span></div>
+  <span id="link" class="link" title="Connection to the camera"></span>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button id="tab-camera" class="tab selected" role="tab" aria-selected="true">Camera</button>
+  <button id="tab-recordings" class="tab" role="tab" aria-selected="false">Recordings</button>
+</nav>
+
+<main>
+  <section id="camera-view">
+    <div id="offline" class="notice warning" hidden>
+      <strong>Not connected to the camera.</strong> Reconnecting… Make sure this device is still on
+      <span id="offline-network">the camera's</span> Wi-Fi network.
+    </div>
+    <div id="interrupted" class="notice warning" hidden>
+      <strong>A recording stopped early.</strong> The camera restarted while recording, ending the
+      recording started <span id="interrupted-start"></span>. What it recorded is under Recordings.
+    </div>
+    <div id="base-notice" class="notice" hidden>
+      This camera is connected to a base station, which controls its recording.
+    </div>
+
+    <div id="previews" class="previews">
+      <figure><img id="preview-0" alt="Left camera"><figcaption>Left</figcaption></figure>
+      <figure><img id="preview-1" alt="Right camera"><figcaption>Right</figcaption></figure>
+    </div>
+
+    <div id="status-card" class="card status-card">
+      <div class="state">
+        <span id="state-dot" class="dot"></span>
+        <span id="state-label">Ready</span>
+        <span id="elapsed" class="elapsed"></span>
+      </div>
+      <div id="session-name" class="muted small"></div>
+      <div class="controls">
+        <button id="start" class="big primary">Start recording</button>
+        <button id="pause" class="big secondary" hidden>Pause</button>
+        <button id="resume" class="big primary" hidden>Resume</button>
+        <button id="stop" class="big danger-outline" hidden>Stop</button>
+      </div>
+      <p id="control-error" class="error" hidden></p>
+    </div>
+
+    <div class="card info">
+      <div class="row">
+        <span>Free space</span>
+        <span id="disk-text" class="value">…</span>
+      </div>
+      <div class="meter"><div id="disk-meter"></div></div>
+      <div class="row">
+        <span>Clock</span>
+        <span id="clock-text" class="value">…</span>
+      </div>
+    </div>
+  </section>
+
+  <section id="recordings-view" hidden>
+    <p class="muted small hint">
+      Downloads need a full browser. If this page opened by itself on joining the network, open
+      <a id="page-link" href="/">this page</a> in your browser instead.
+    </p>
+    <div id="recordings"></div>
+    <p id="recordings-empty" class="muted center" hidden>No recordings on this camera.</p>
+  </section>
+</main>
+
+<div id="dialog" class="scrim" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-text"></p>
+    <div id="dialog-buttons" class="dialog-buttons"></div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>
