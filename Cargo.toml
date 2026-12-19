@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["protocol", "arctos", "stitching", "calibration", "csw", "bsw", "ssw"]
-default-members = ["protocol", "arctos", "stitching", "calibration", "bsw", "ssw"]
+members = ["protocol", "arctos", "stitching", "calibration", "csw", "bsw", "ssw", "scene-codec"]
+default-members = ["protocol", "arctos", "stitching", "calibration", "bsw", "ssw", "scene-codec"]
 
 [workspace.package]
 edition = "2024"
@@ -14,6 +14,7 @@ protocol = { path = "protocol" }
 arctos = { path = "arctos" }
 stitching = { path = "stitching" }
 calibration = { path = "calibration" }
+scene-codec = { path = "scene-codec" }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1"

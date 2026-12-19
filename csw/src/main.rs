@@ -135,6 +135,7 @@ async fn main() -> Result<()> {
         margins: margins_rx,
         buffer: buffer_rx,
         open_match,
+        keyframe_span: Duration::from_micros(rig::KEYFRAME_INTERVAL as u64 * rig::frame_micros() as u64),
     }
     .spawn(inputs_rx);
     let (audio_device, audio_device_rx) = watch::channel(DEFAULT_AUDIO_DEVICE.to_owned());

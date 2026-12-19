@@ -26,8 +26,13 @@ pub mod rig {
     pub const FPS: u32 = 56;
     /// Every `IDLE_PREVIEW_DECIMATION`th sensor frame is encoded while idle.
     pub const IDLE_PREVIEW_DECIMATION: u32 = 4;
-    /// Every `RECORD_PREVIEW_DECIMATION`th recording JPEG is also sent live.
+    /// Every `RECORD_PREVIEW_DECIMATION`th sensor frame is previewed live
+    /// while recording.
     pub const RECORD_PREVIEW_DECIMATION: u32 = 2;
+    /// Recorded frames from one keyframe to the next: footage can only start
+    /// at a keyframe, so each camera's recording of a point may start up to
+    /// this many frames early.
+    pub const KEYFRAME_INTERVAL: u32 = FPS;
     /// Audio is recorded as mono signed 16-bit little-endian PCM at this rate.
     pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 
@@ -88,6 +93,14 @@ impl Side {
         match self {
             Side::Left => LEFT_FILE,
             Side::Right => RIGHT_FILE,
+        }
+    }
+
+    /// The JPEG file cameras recorded before [`Self::file_name`].
+    pub fn jpeg_file_name(self) -> &'static str {
+        match self {
+            Side::Left => LEFT_JPEG_FILE,
+            Side::Right => RIGHT_JPEG_FILE,
         }
     }
 
@@ -339,7 +352,7 @@ impl Directive {
 
 /// One contiguous run of frames, stored as a directory named after its start
 /// time containing [`LEFT_FILE`], [`RIGHT_FILE`] and (if the match has audio)
-/// [`AUDIO_FILE`]. The base station replaces the JPEG files with
+/// [`AUDIO_FILE`]. The base station replaces the cameras' files with
 /// [`LEFT_VIDEO`] and [`RIGHT_VIDEO`] before stitching or uploading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
@@ -359,10 +372,15 @@ impl Segment {
     }
 }
 
-/// Concatenated baseline JPEG frames from the left camera.
-pub const LEFT_FILE: &str = "left.mjpeg";
-/// Concatenated baseline JPEG frames from the right camera.
-pub const RIGHT_FILE: &str = "right.mjpeg";
+/// The left camera's frames, as a `scene-codec` stream starting at a keyframe.
+pub const LEFT_FILE: &str = "left.scene";
+/// The right camera's frames, as a `scene-codec` stream starting at a keyframe.
+pub const RIGHT_FILE: &str = "right.scene";
+/// Concatenated baseline JPEG frames from the left camera, as cameras
+/// recorded before they coded their footage.
+pub const LEFT_JPEG_FILE: &str = "left.mjpeg";
+/// Concatenated baseline JPEG frames from the right camera, likewise.
+pub const RIGHT_JPEG_FILE: &str = "right.mjpeg";
 /// The left camera's frames encoded as H.264, which replaces [`LEFT_FILE`].
 pub const LEFT_VIDEO: &str = "left.mp4";
 /// The right camera's frames encoded as H.264, which replaces [`RIGHT_FILE`].
@@ -387,8 +405,8 @@ pub struct MatchManifest {
 }
 
 impl MatchManifest {
-    /// The files the camera uploads: a Motion JPEG for each camera, and the
-    /// audio, if recorded.
+    /// The files the camera uploads: a stream for each camera, and the audio,
+    /// if recorded.
     pub fn files(&self) -> impl Iterator<Item = (Segment, &'static str)> + '_ {
         let audio: &[&str] = if self.audio { &[AUDIO_FILE] } else { &[] };
         self.segments.iter().flat_map(move |&segment| {

@@ -1049,6 +1049,7 @@ dependencies = [
  "libcamera",
  "protocol",
  "reqwest",
+ "scene-codec",
  "serde",
  "serde_json",
  "tokio",
@@ -4995,6 +4996,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "scene-codec"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "turbojpeg",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5434,6 +5443,7 @@ dependencies = [
  "pollster",
  "protocol",
  "reqwest",
+ "scene-codec",
  "serde",
  "serde_json",
  "tokio",

@@ -1,7 +1,7 @@
 //! Match recordings and rendering them into one stitched video.
 //!
 //! A recording lives in a directory holding the segment directories sent by
-//! the camera, plus [`RECORDING_FILE`] describing it. Each segment's JPEG
+//! the camera, plus [`RECORDING_FILE`] describing it. Each segment's camera
 //! files are encoded into MP4s and deleted, then it is rendered by stitching
 //! every segment's frames one after another into [`VIDEO_FILE`], which is
 //! uploaded to Arctos with an anchor at the start of each segment so viewers
@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use protocol::{AUDIO_FILE, MatchManifest, Segment, Side, Timestamp, rig};
 use serde::{Deserialize, Serialize};
 
-use crate::encode::{self, Encoder, VideoQuality};
+use crate::encode::{self, Encoder, FrameFormat, VideoQuality};
 use crate::geometry::StitchConfig;
 use crate::gpu::{Gpu, Output, OverlayImage, Stitcher};
 use crate::mjpeg::YuvFrame;
@@ -154,9 +154,9 @@ impl OverlayImages {
     }
 }
 
-/// Encodes each segment's JPEG files into H.264 MP4s and deletes the JPEGs.
-/// A segment that already has an MP4 is left alone, and a JPEG left beside
-/// it is deleted. Reports progress in `[0, 1]`.
+/// Encodes each segment's camera files into H.264 MP4s and deletes them. A
+/// segment that already has an MP4 is left alone, and a camera file left
+/// beside it is deleted. Reports progress in `[0, 1]`.
 pub fn encode_videos(dir: &Path, recording: &Recording, progress: impl Fn(f32)) -> Result<()> {
     let segments = &recording.manifest.segments;
     let total = segments.len() * Side::BOTH.len();
@@ -168,28 +168,33 @@ pub fn encode_videos(dir: &Path, recording: &Recording, progress: impl Fn(f32)) 
     for segment in segments {
         let source = dir.join(segment.dir_name());
         for side in Side::BOTH {
-            let jpeg = source.join(side.file_name());
+            let files = [
+                (source.join(side.file_name()), FrameFormat::Coded),
+                (source.join(side.jpeg_file_name()), FrameFormat::Jpeg),
+            ];
             let video = source.join(side.video_file_name());
             if !video.is_file() {
-                if !jpeg.is_file() {
+                let Some((footage_file, format)) = files.iter().find(|(file, _)| file.is_file()) else {
                     bail!(
                         "segment {} is missing {}",
                         segment.dir_name(),
                         side.file_name()
                     );
-                }
+                };
                 // Removed if encoding fails, so a half-written file never counts as done.
                 let partial = source.join(format!("{}.partial", side.video_file_name()));
-                encode::encode_mjpeg(&jpeg, &partial, rig::FPS, segment.frames, |portion| {
+                encode::encode_footage(footage_file, *format, &partial, rig::FPS, segment.frames, |portion| {
                     progress((completed as f32 + portion) / total as f32);
                 })
-                .with_context(|| format!("encoding {}", jpeg.display()))?;
+                .with_context(|| format!("encoding {}", footage_file.display()))?;
                 std::fs::rename(&partial, &video)
                     .with_context(|| format!("saving {}", video.display()))?;
             }
-            if jpeg.is_file() {
-                std::fs::remove_file(&jpeg)
-                    .with_context(|| format!("removing {}", jpeg.display()))?;
+            for (footage_file, _) in &files {
+                if footage_file.is_file() {
+                    std::fs::remove_file(footage_file)
+                        .with_context(|| format!("removing {}", footage_file.display()))?;
+                }
             }
             completed += 1;
             progress(completed as f32 / total as f32);

@@ -56,7 +56,12 @@ pub enum Input {
 pub struct CameraFrame {
     pub side: Side,
     pub timestamp: Timestamp,
-    pub jpeg: Arc<[u8]>,
+    /// Which of the pairs the cameras' frames were matched into as they were
+    /// captured it belongs to.
+    pub pair: u64,
+    pub keyframe: bool,
+    /// The coded frame, as a [`scene_codec`] stream record.
+    pub record: Arc<[u8]>,
 }
 
 pub struct AudioChunk {
@@ -82,6 +87,10 @@ pub struct Recorder {
     pub buffer: watch::Receiver<Duration>,
     /// The match being recorded, if any.
     pub open_match: watch::Sender<Option<OpenMatch>>,
+    /// How far apart keyframes may be. Footage can only start at one, so
+    /// this much more is kept before each point, and what comes before its
+    /// first keyframe left out.
+    pub keyframe_span: Duration,
 }
 
 #[derive(Clone)]
@@ -136,9 +145,9 @@ struct State {
     pairer: Pairer,
     /// Frames waiting in memory to be kept or discarded, oldest first.
     frames: VecDeque<StereoFrame>,
-    /// Bytes of JPEG in `frames`.
+    /// Bytes of coded frames in `frames`.
     memory_bytes: u64,
-    /// Most bytes of JPEG `frames` and the writer's backlog may hold
+    /// Most bytes of coded frames `frames` and the writer's backlog may hold
     /// together, from the memory the Pi can spare.
     memory_budget: u64,
     writer: Writer,
@@ -149,6 +158,9 @@ struct State {
     confirmed_at: Timestamp,
     /// Matches already finished. A later record of one of them is ignored.
     finished: BTreeSet<String>,
+    /// Whether frames were lost since the last keyframe, so the ones coming
+    /// can't be decoded until the next.
+    broken: bool,
 }
 
 /// What to do with a frame whose time is `t`.
@@ -177,8 +189,8 @@ fn fate(timestamp: Timestamp, play: &[Span], margins: Margins, confirmed_at: Tim
     }
 }
 
-fn jpeg_bytes(frame: &StereoFrame) -> u64 {
-    frame.jpegs.iter().map(|jpeg| jpeg.len() as u64).sum()
+fn record_bytes(frame: &StereoFrame) -> u64 {
+    frame.records.iter().map(|record| record.len() as u64).sum()
 }
 
 impl State {
@@ -194,6 +206,7 @@ impl State {
             session: None,
             confirmed_at: Timestamp(0),
             finished: BTreeSet::new(),
+            broken: false,
         }
     }
 
@@ -207,12 +220,7 @@ impl State {
             }
             match input {
                 Input::Guide { directive, confirmed_at } => self.on_guide(directive, confirmed_at)?,
-                Input::Frame(frame) if self.session.is_some() => {
-                    for stereo in self.pairer.push(frame) {
-                        self.hold(stereo);
-                    }
-                    self.release()?;
-                }
+                Input::Frame(frame) if self.session.is_some() => self.take(frame)?,
                 Input::Audio(chunk) if self.session.is_some() => self.audio.push_back(chunk),
                 // Stragglers from before the match started or after it ended.
                 Input::Frame(_) | Input::Audio(_) => {}
@@ -250,14 +258,32 @@ impl State {
         self.config.open_match.send_replace(open_match);
     }
 
+    /// The footage to keep around each point, with the extra keyframe span
+    /// before it.
+    fn margins(&self) -> Margins {
+        let margins = *self.config.margins.borrow();
+        Margins { before: margins.before + self.config.keyframe_span, ..margins }
+    }
+
     fn held_span(&self) -> Duration {
         self.frames.front().zip(self.frames.back()).map_or(Duration::ZERO, |(oldest, newest)| {
             Duration::from_micros(newest.timestamp.micros_since(oldest.timestamp).max(0) as u64)
         })
     }
 
+    fn take(&mut self, frame: CameraFrame) -> Result<()> {
+        for stereo in self.pairer.push(frame) {
+            // After a gap, frames only decode again from a keyframe.
+            self.broken = (self.broken || stereo.after_gap) && !stereo.keyframe;
+            if !self.broken {
+                self.hold(stereo);
+            }
+        }
+        self.release()
+    }
+
     fn hold(&mut self, frame: StereoFrame) {
-        self.memory_bytes += jpeg_bytes(&frame);
+        self.memory_bytes += record_bytes(&frame);
         self.frames.push_back(frame);
     }
 
@@ -316,8 +342,7 @@ impl State {
     /// stay where they are: the new match carries on in the same files.
     fn hand_off(&mut self, match_id: String, play: Vec<Span>) -> Result<()> {
         self.close_open_spans();
-        self.flush_pairer();
-        let margins = *self.config.margins.borrow();
+        let margins = self.margins();
         let covered_until = self
             .session
             .as_ref()
@@ -354,11 +379,10 @@ impl State {
         self.session.as_mut().expect("an open match").play = play;
         self.close_open_spans();
         self.config.recording.store(false, Ordering::Relaxed);
-        self.flush_pairer();
+        self.pairer.clear();
         self.decide_through(Timestamp(i64::MAX))?;
         let session = self.session.take().expect("an open match");
         self.finish(session)?;
-        self.pairer = Pairer::default();
         self.audio.clear();
         Ok(())
     }
@@ -405,16 +429,11 @@ impl State {
         }
     }
 
-    fn flush_pairer(&mut self) {
-        for frame in self.pairer.flush() {
-            self.hold(frame);
-        }
-    }
 
     /// Keeps or discards every frame, written or in memory, that a
     /// confirmation at `confirmed_at` decides.
     fn decide_through(&mut self, confirmed_at: Timestamp) -> Result<()> {
-        let margins = *self.config.margins.borrow();
+        let margins = self.margins();
         let session = self.session.as_mut().expect("a match is open");
         let before = session.segments.len();
         session.decide(margins, confirmed_at, &mut self.audio)?;
@@ -424,7 +443,7 @@ impl State {
                 break;
             }
             let frame = self.frames.pop_front().expect("not empty");
-            self.memory_bytes -= jpeg_bytes(&frame);
+            self.memory_bytes -= record_bytes(&frame);
             match fate {
                 Fate::Keep => session.keep(frame, &mut self.audio)?,
                 Fate::Drop => session.close()?,
@@ -441,10 +460,10 @@ impl State {
     /// memory once they are older than the buffer or don't fit in it beside
     /// the writer's backlog. Waits while the backlog alone doesn't fit.
     fn release(&mut self) -> Result<()> {
+        let margins = self.margins();
         let Some(session) = &mut self.session else {
             return Ok(());
         };
-        let margins = *self.config.margins.borrow();
         let buffer = *self.config.buffer.borrow();
         let confirmed_at = self.confirmed_at;
         let before = session.segments.len();
@@ -456,7 +475,7 @@ impl State {
                 break;
             }
             let frame = self.frames.pop_front().expect("not empty");
-            self.memory_bytes -= jpeg_bytes(&frame);
+            self.memory_bytes -= record_bytes(&frame);
             match fate(frame.timestamp, &session.play, margins, confirmed_at) {
                 Fate::Keep => session.keep(frame, &mut self.audio)?,
                 Fate::Drop => session.close()?,
@@ -539,11 +558,16 @@ struct AudioFile(Arc<Mutex<Option<BufWriter<File>>>>);
 
 struct Undecided {
     timestamp: Timestamp,
+    keyframe: bool,
     written: Written,
 }
 
 impl Session {
     fn keep(&mut self, frame: StereoFrame, audio: &mut VecDeque<AudioChunk>) -> Result<()> {
+        // Footage can only start at a keyframe; what's before it is left out.
+        if self.open.is_none() && !frame.keyframe {
+            return Ok(());
+        }
         let timestamp = frame.timestamp;
         let written = self.track.append(frame, self.open.is_some())?;
         self.extend(timestamp, &written)?;
@@ -551,10 +575,10 @@ impl Session {
     }
 
     fn write_undecided(&mut self, frame: StereoFrame) -> Result<()> {
-        let timestamp = frame.timestamp;
+        let (timestamp, keyframe) = (frame.timestamp, frame.keyframe);
         let continues = self.open.is_some() || !self.undecided.is_empty();
         let written = self.track.append(frame, continues)?;
-        self.undecided.push_back(Undecided { timestamp, written });
+        self.undecided.push_back(Undecided { timestamp, keyframe, written });
         Ok(())
     }
 
@@ -565,8 +589,13 @@ impl Session {
         while let Some(undecided) = self.undecided.front() {
             match fate(undecided.timestamp, &self.play, margins, confirmed_at) {
                 Fate::Wait => break,
+                // Footage can only start at a keyframe; what's before it is cut.
+                Fate::Keep if self.open.is_none() && !self.undecided.front().expect("not empty").keyframe => {
+                    let Undecided { written, .. } = self.undecided.pop_front().expect("not empty");
+                    cut.add(&mut self.track, written.start, written.end)?;
+                }
                 Fate::Keep => {
-                    let Undecided { timestamp, written } = self.undecided.pop_front().expect("not empty");
+                    let Undecided { timestamp, written, .. } = self.undecided.pop_front().expect("not empty");
                     if self.open.is_none() {
                         cut.add(&mut self.track, written.start, written.frame)?;
                     }
@@ -715,7 +744,7 @@ struct Track {
 
 /// Where an appended frame went in each file: from `start`, repeats of the
 /// frame before it for frames the camera missed, then from `frame` its own
-/// JPEG, up to `end`.
+/// record, up to `end`.
 struct Written {
     start: [u64; 2],
     frame: [u64; 2],
@@ -752,15 +781,15 @@ impl Track {
             _ => 0,
         };
         let start = self.lengths;
-        let mut jpegs = Vec::with_capacity(repeats as usize + 1);
+        let mut records = Vec::with_capacity(repeats as usize + 1);
         if repeats > 0 {
-            let last = &self.last.as_ref().expect("checked").jpegs;
-            jpegs.extend(std::iter::repeat_n(last.clone(), repeats as usize));
+            let repeat: Arc<[u8]> = Arc::from(scene_codec::REPEAT_RECORD);
+            records.extend(std::iter::repeat_n([repeat.clone(), repeat], repeats as usize));
         }
-        jpegs.push(frame.jpegs.clone());
-        self.write(jpegs)?;
+        records.push(frame.records.clone());
+        self.write(records)?;
         let end = self.lengths;
-        let frame_start = Side::BOTH.map(|side| end[side.index()] - frame.jpegs[side.index()].len() as u64);
+        let frame_start = Side::BOTH.map(|side| end[side.index()] - frame.records[side.index()].len() as u64);
         self.last = Some(frame);
         Ok(Written {
             start,
@@ -770,12 +799,12 @@ impl Track {
         })
     }
 
-    /// Appends each of `frames`' JPEGs to its side's file.
+    /// Appends each of `frames`' records to its side's file.
     fn write(&mut self, frames: Vec<[Arc<[u8]>; 2]>) -> Result<()> {
         let mut bytes = 0;
-        for jpegs in &frames {
+        for records in &frames {
             for side in Side::BOTH {
-                let length = jpegs[side.index()].len() as u64;
+                let length = records[side.index()].len() as u64;
                 self.lengths[side.index()] += length;
                 bytes += length;
             }
@@ -783,9 +812,9 @@ impl Track {
         let files = self.files.clone();
         self.writer.run(bytes, move || {
             let mut files = files.lock().unwrap();
-            for jpegs in &frames {
+            for records in &frames {
                 for side in Side::BOTH {
-                    files[side.index()].write_all(&jpegs[side.index()])?;
+                    files[side.index()].write_all(&records[side.index()])?;
                 }
             }
             Ok(())
@@ -1022,6 +1051,7 @@ mod tests {
                 margins,
                 buffer,
                 open_match: watch::channel(None).0,
+                keyframe_span: Duration::ZERO,
             },
             Writer::inline(),
         )
@@ -1052,15 +1082,17 @@ mod tests {
         Span { start, end }
     }
 
-    /// The JPEGs of frame `n`: a byte for each side, telling the frames apart.
-    fn jpegs(n: i64) -> [Arc<[u8]>; 2] {
+    /// The records of frame `n`: a byte for each side, telling the frames apart.
+    fn records(n: i64) -> [Arc<[u8]>; 2] {
         [Arc::from([2 * n as u8]), Arc::from([2 * n as u8 + 1])]
     }
 
     fn feed(state: &mut State, n: i64) -> Result<()> {
         state.hold(StereoFrame {
             timestamp: frame(n),
-            jpegs: jpegs(n),
+            keyframe: true,
+            records: records(n),
+            after_gap: false,
         });
         state.release()
     }
@@ -1320,6 +1352,84 @@ mod tests {
         assert_eq!(state.held_span(), Duration::from_micros(rig::frame_micros() as u64));
         let session = state.session.as_ref().unwrap();
         assert_eq!(session.open.as_ref().unwrap().segment.frames, 3);
+        Ok(())
+    }
+
+    /// Each side's frame `n` as its camera thread sends it, with a keyframe
+    /// every `every` pairs.
+    fn camera_frames(n: i64, every: i64) -> [CameraFrame; 2] {
+        Side::BOTH.map(|side| CameraFrame {
+            side,
+            timestamp: frame(n),
+            pair: n as u64,
+            keyframe: n % every == 0,
+            record: records(n)[side.index()].clone(),
+        })
+    }
+
+    fn repeat() -> Vec<u8> {
+        scene_codec::REPEAT_RECORD.to_vec()
+    }
+
+    #[test]
+    fn footage_starts_at_a_keyframe_kept_from_a_keyframe_span_before_the_point() -> Result<()> {
+        let root = temp("keyframes");
+        // Keyframes every fourth frame; the point is frames 6 to 9.
+        for (span_frames, first) in [(0, 8), (4, 4)] {
+            let mut state = state(&root, Duration::from_secs(12));
+            state.config.keyframe_span = Duration::from_micros((span_frames * rig::frame_micros()) as u64);
+            let match_id = format!("span{span_frames}");
+            let play = vec![span(frame(6), Some(frame(9)))];
+            state.on_guide(record(&match_id, play.clone()), frame(0))?;
+            for n in 0..12 {
+                for side in camera_frames(n, 4) {
+                    state.take(side)?;
+                }
+            }
+            state.on_guide(finalize(&match_id, play), frame(20))?;
+            let stored = stored(&root, &match_id);
+            assert_eq!(stored.segments.len(), 1);
+            assert_eq!(stored.segments[0].segment.start, frame(first));
+            assert_eq!(left(&root, &match_id, &stored.segments[0]), left_bytes(first..10));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_missed_frame_is_a_repeat() -> Result<()> {
+        let root = temp("repeat");
+        let mut state = state(&root, Duration::from_secs(12));
+        let play = vec![span(frame(0), Some(frame(4)))];
+        state.on_guide(record("a", play.clone()), frame(0))?;
+        for n in [0, 1, 3, 4] {
+            feed(&mut state, n)?;
+        }
+        state.on_guide(finalize("a", play), frame(10))?;
+        let stored = stored(&root, "a");
+        assert_eq!(stored.segments[0].segment.frames, 5);
+        assert_eq!(left(&root, "a", &stored.segments[0]), [vec![0, 2], repeat(), vec![6, 8]].concat());
+        Ok(())
+    }
+
+    #[test]
+    fn after_a_lost_frame_footage_waits_for_a_keyframe() -> Result<()> {
+        let root = temp("lost");
+        let mut state = state(&root, Duration::from_secs(12));
+        let play = vec![span(frame(0), Some(frame(7)))];
+        state.on_guide(record("a", play.clone()), frame(0))?;
+        for n in 0..8 {
+            for side in camera_frames(n, 4) {
+                // The left camera's frame 2 never comes.
+                if !(n == 2 && side.side == Side::Left) {
+                    state.take(side)?;
+                }
+            }
+        }
+        state.on_guide(finalize("a", play), frame(10))?;
+        let stored = stored(&root, "a");
+        assert_eq!(stored.segments.len(), 1);
+        assert_eq!(stored.segments[0].segment.frames, 8);
+        assert_eq!(left(&root, "a", &stored.segments[0]), [vec![0, 2], repeat(), repeat(), vec![8, 10, 12, 14]].concat());
         Ok(())
     }
 }

@@ -175,6 +175,21 @@ Each point gets uploaded to the base station once it ends, while the
 match goes on recording. Once the match ends and the base station
 confirms receipt of all of it, the files are deleted from the camera.
 
+The cameras code what they record with =scene-codec=, written for
+this: each frame is coded against the camera's picture of the scene so
+far, following its sway, so what stays still costs almost nothing and
+what only the sensor's noise changes is never sent. Footage stays at
+least as close to the scene as a JPEG of the same quality, in around a
+tenth of the space, coded in real time on a core per camera. The two
+cameras' frames are paired as they are captured and both get a
+keyframe every second, so a point's footage starts up to a second
+before its margin. If a camera's coder falls behind, as when the whole
+picture changes at once, it codes part of each frame and lets the rest
+follow over the next few, and skips previews, rather than drop frames.
+The base station decodes the footage into its MP4s. To turn
+a file from a standalone session into raw frames for ffmpeg:
+=cargo run --release -p scene-codec --example decode -- left.scene=.
+
 *** =bsw= logic
 =bsw= will:
 
@@ -344,8 +359,8 @@ The cloud server uploads what it stitches, so when stitching in the cloud
 the two are one option, *Stitch and upload later*.
 
 Under Recordings, *JPEG quality* is how finely the cameras compress the
-frames they record (higher takes more of their CPU, so they may drop
-frames, and makes bigger uploads), and *Video quality* is how finely
+frames they record: they keep the detail a JPEG of that quality would
+(higher makes bigger uploads), and *Video quality* is how finely
 stitched videos are compressed, wherever they are stitched. *Before
 points* and *After points* are how much of what happens around each
 point the videos include. The cameras hold every frame for *Camera

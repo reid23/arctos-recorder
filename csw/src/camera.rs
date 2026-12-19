@@ -1,12 +1,16 @@
-//! Captures both cameras with libcamera and JPEG-encodes their frames.
+//! Captures both cameras with libcamera, codes the frames recorded and
+//! JPEG-encodes the ones sent live.
 //!
 //! The ISP produces two streams per frame: the full recording resolution and
 //! a preview of the size the base station asks for. One thread owns
-//! libcamera and recycles requests. While recording, every second recording
-//! JPEG is also sent live without another encode. While idle, each camera
-//! has a thread encoding every fourth preview frame. The right camera's
-//! frames sent live are the ones nearest in time to the left camera's, so the
-//! base station can pair them. Previews are only sent while the base station
+//! libcamera and recycles requests. While recording, the cameras' frames
+//! are matched into pairs exposed together as they arrive, and each camera
+//! has a thread coding its frames of the pairs, in order, with a keyframe
+//! every [`rig::KEYFRAME_INTERVAL`] pairs (see [`scene_codec`]); every
+//! second frame's preview is also JPEG-encoded and sent live. While idle,
+//! each camera has a thread encoding every fourth preview frame. The right
+//! camera's frames sent live are the ones nearest in time to the left
+//! camera's, so the base station can pair them. Previews are only sent while the base station
 //! streams them, or one pair when it asks. Streaming at full rate, every
 //! frame is encoded at the recording resolution and sent live. While the
 //! camera's own web page is watched, every fourth frame also goes there at
@@ -41,8 +45,20 @@ use crate::stats::FrameCounters;
 
 /// Frame buffers per stream per camera; bounds how far encoding may lag.
 const BUFFERS: u32 = 8;
-/// Threads encoding the full-resolution frames of both cameras.
-const RECORD_ENCODERS: usize = 4;
+/// Threads JPEG-encoding the full-resolution frames of both cameras when
+/// they stream every frame.
+const FULL_RATE_ENCODERS: usize = 4;
+/// Frames waiting for a camera's coder at which it is falling behind: it
+/// then codes no more than [`BEHIND_SHARE`] of a frame, leaving the rest of
+/// what changed to the frames after, puts off keyframes, and sends no
+/// previews.
+const BEHIND: usize = 2;
+/// The share of a frame's macroblocks a coder that is behind may code: an
+/// eighth of a frame where everything changes takes some 15 ms of the
+/// 18 ms frames come in.
+const BEHIND_SHARE: usize = 8;
+/// How often each camera's coder reports how it keeps up.
+const CODER_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 /// How long autofocusing may take before the cameras still scanning count
 /// as having found nothing to focus on.
 const AUTOFOCUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,7 +72,8 @@ const REQUEST_LEAD_FRAMES: i64 = 2;
 pub struct Outputs {
     /// Whether full-resolution frames are wanted (only while a match is on).
     pub recording: Arc<AtomicBool>,
-    /// JPEG quality of the full-resolution frames.
+    /// The JPEG quality (1 to 100) whose detail the recorded frames keep;
+    /// also the quality of full-resolution frames streamed live.
     pub record_quality: Arc<AtomicU8>,
     /// The size the previews should be. Changing it restarts capturing, so
     /// it waits until nothing is being recorded.
@@ -113,6 +130,8 @@ struct Job {
     side: Side,
     streams: Streams,
     request: Request,
+    /// The pair a recorded frame belongs to.
+    pair: Option<Pair>,
     /// Whether the full-resolution frame is to be encoded.
     full: bool,
     /// Whether the full-resolution frame is recorded.
@@ -133,17 +152,32 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
     );
 
     let (events_tx, events_rx) = unbounded();
-    let (record_jobs_tx, record_jobs_rx) = unbounded();
-    for i in 0..RECORD_ENCODERS {
-        let (jobs, events, encoder) = (record_jobs_rx.clone(), events_tx.clone(), encoder.clone());
+    let (full_rate_jobs_tx, full_rate_jobs_rx) = unbounded();
+    for i in 0..FULL_RATE_ENCODERS {
+        let (jobs, events, encoder) = (full_rate_jobs_rx.clone(), events_tx.clone(), encoder.clone());
         thread::Builder::new()
             .name(format!("encode-{i}"))
             .spawn(move || {
-                let error = encoder.run_records(jobs, events).unwrap_err();
+                let error = encoder.run_full_rate(jobs, events).unwrap_err();
                 tracing::error!("encoder failed: {error:#}");
                 std::process::exit(1);
             })?;
     }
+    let recording_jobs = Side::BOTH
+        .into_iter()
+        .map(|side| {
+            let (jobs_tx, jobs) = unbounded();
+            let (events, encoder) = (events_tx.clone(), encoder.clone());
+            thread::Builder::new()
+                .name(format!("code-{side:?}").to_lowercase())
+                .spawn(move || {
+                    let error = encoder.run_recording(side, jobs, events).unwrap_err();
+                    tracing::error!("coder failed: {error:#}");
+                    std::process::exit(1);
+                })?;
+            Ok(jobs_tx)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let preview_jobs = Side::BOTH
         .into_iter()
         .map(|side| {
@@ -177,6 +211,7 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
     let mut stats = [Stats::default(), Stats::default()];
     let mut picker = PreviewPicker::default();
     let mut web_picker = PreviewPicker::default();
+    let mut pairer = CapturePairer::<Job>::default();
     let mut requested = RequestedPreview::default();
     let mut focuser = Focuser::default();
     // Preview sizes the cameras couldn't be set up for, which aren't tried
@@ -202,7 +237,8 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                 }
                 let complete = request.status() == RequestStatus::Complete;
                 let live = *encoder.outputs.live.borrow();
-                let record = complete && encoder.outputs.recording.load(Ordering::Relaxed);
+                let recording = encoder.outputs.recording.load(Ordering::Relaxed);
+                let record = complete && recording;
                 let full = record || (complete && live.full_rate);
                 let preview_decimation = if live.full_rate {
                     1
@@ -225,13 +261,32 @@ fn capture(encoder: Arc<Encoder>) -> Result<()> {
                     side,
                     streams: rigs[side.index()].streams,
                     request,
+                    pair: None,
                     full,
                     record,
                     preview,
                     web,
                 };
-                if job.full {
-                    record_jobs_tx.send(job).map_err(|_| anyhow!("encoders stopped"))?;
+                if !recording {
+                    for job in pairer.stop() {
+                        rigs[job.side.index()].requeue(job.request)?;
+                    }
+                }
+                if job.record {
+                    let (paired, unpaired) = pairer.offer(side, job, sensor_nanos);
+                    for job in unpaired {
+                        rigs[job.side.index()].requeue(job.request)?;
+                    }
+                    if let Some((pair, jobs)) = paired {
+                        for mut job in jobs {
+                            job.pair = Some(pair);
+                            recording_jobs[job.side.index()]
+                                .send(job)
+                                .map_err(|_| anyhow!("coders stopped"))?;
+                        }
+                    }
+                } else if job.full {
+                    full_rate_jobs_tx.send(job).map_err(|_| anyhow!("encoders stopped"))?;
                 } else if job.preview || job.web {
                     preview_jobs[side.index()]
                         .send(job)
@@ -393,6 +448,69 @@ impl PreviewPicker {
                 }
             }
         }
+    }
+}
+
+/// Which pair a recorded frame belongs to.
+#[derive(Clone, Copy)]
+struct Pair {
+    index: u64,
+    /// Whether both cameras' frames of it are to be keyframes.
+    keyframe: bool,
+}
+
+/// Matches the two cameras' recorded frames exposed together into pairs as
+/// they arrive, so each camera's coder codes the same pairs and their
+/// keyframes fall on the same ones. A frame no frame of the other camera is
+/// near is passed back unrecorded.
+struct CapturePairer<T> {
+    /// Each camera's frames waiting for the other's, with their sensor
+    /// times, oldest first.
+    waiting: [std::collections::VecDeque<(i64, T)>; 2],
+    next: u64,
+    /// Pairs since the last keyframe; `None` until the first after
+    /// recording starts.
+    since_keyframe: Option<u32>,
+}
+
+impl<T> Default for CapturePairer<T> {
+    fn default() -> Self {
+        CapturePairer { waiting: Default::default(), next: 0, since_keyframe: None }
+    }
+}
+
+impl<T> CapturePairer<T> {
+    /// Takes `side`'s recorded frame exposed at `sensor_nanos`, returning a
+    /// pair it completes (indexed by [`Side::index`]) and the frames now
+    /// known to have no partner.
+    fn offer(&mut self, side: Side, frame: T, sensor_nanos: i64) -> (Option<(Pair, [T; 2])>, Vec<T>) {
+        let skew = rig::frame_micros() * 1000 / 2;
+        let other = &mut self.waiting[side.opposite().index()];
+        let mut unpaired = Vec::new();
+        while other.front().is_some_and(|(nanos, _)| *nanos < sensor_nanos - skew) {
+            unpaired.push(other.pop_front().expect("checked").1);
+        }
+        if other.front().is_none_or(|(nanos, _)| (*nanos - sensor_nanos).abs() > skew) {
+            self.waiting[side.index()].push_back((sensor_nanos, frame));
+            return (None, unpaired);
+        }
+        let (_, partner) = other.pop_front().expect("checked");
+        let keyframe = self.since_keyframe.is_none_or(|since| since + 1 >= rig::KEYFRAME_INTERVAL);
+        self.since_keyframe = Some(if keyframe { 0 } else { self.since_keyframe.expect("checked") + 1 });
+        let pair = Pair { index: self.next, keyframe };
+        self.next += 1;
+        let frames = match side {
+            Side::Left => [frame, partner],
+            Side::Right => [partner, frame],
+        };
+        (Some((pair, frames)), unpaired)
+    }
+
+    /// Recording stopped: the next pair is a keyframe, and frames waiting
+    /// go back unrecorded.
+    fn stop(&mut self) -> Vec<T> {
+        self.since_keyframe = None;
+        self.waiting.iter_mut().flat_map(|waiting| waiting.drain(..).map(|(_, frame)| frame)).collect()
     }
 }
 
@@ -703,13 +821,15 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn run_records(&self, jobs: Receiver<Job>, events: Sender<Event>) -> Result<()> {
+    /// JPEG-encodes full-resolution frames to stream every one live.
+    fn run_full_rate(&self, jobs: Receiver<Job>, events: Sender<Event>) -> Result<()> {
         let mut compressor = Compressor::new()?;
         for job in jobs {
-            let frame = self.encode_record(&mut compressor, &job)?;
+            let jpeg: Arc<[u8]> = self.encode_full(&mut compressor, &job)?.into();
             if job.web {
                 self.encode_web(&mut compressor, &job)?;
             }
+            let timestamp = self.timestamp(&job)?;
             events
                 .send(Event::Encoded(job.side, job.request))
                 .map_err(|_| anyhow!("capture stopped"))?;
@@ -718,18 +838,89 @@ impl Encoder {
                     .outputs
                     .previews
                     .try_send(PreviewFrame {
-                        side: frame.side,
-                        timestamp: frame.timestamp,
-                        jpeg: Arc::clone(&frame.jpeg),
+                        side: job.side,
+                        timestamp,
+                        jpeg,
                     })
                     .is_ok();
-                self.outputs.counters.count_preview(frame.side, sent);
-            }
-            if job.record {
-                self.outputs.frames.send(Input::Frame(frame))?;
+                self.outputs.counters.count_preview(job.side, sent);
             }
         }
         bail!("job channel closed")
+    }
+
+    /// Codes one camera's recorded frames, in order, and encodes their
+    /// previews.
+    fn run_recording(&self, side: Side, jobs: Receiver<Job>, events: Sender<Event>) -> Result<()> {
+        let mut compressor = Compressor::new()?;
+        // The coder, and the quality it was made for.
+        let mut coder: Option<(u8, scene_codec::Encoder)> = None;
+        let (width, height) = (rig::RECORD_SIZE.0 as usize, rig::RECORD_SIZE.1 as usize);
+        // Reported every so often: the slowest frame and the longest queue.
+        let mut reported = Instant::now();
+        let (mut slowest, mut most_waiting, mut behind_frames) = (Duration::ZERO, 0, 0);
+        let macroblocks = (width / 16) * (height / 16);
+        for job in jobs.iter() {
+            let waiting = jobs.len();
+            most_waiting = most_waiting.max(waiting);
+            let behind = waiting >= BEHIND;
+            behind_frames += behind as u32;
+            let started = Instant::now();
+            let pair = job.pair.expect("recorded frames are paired");
+            let quality = self.outputs.record_quality.load(Ordering::Relaxed);
+            if coder.as_ref().is_none_or(|(made_for, _)| *made_for != quality) {
+                let settings = scene_codec::Settings {
+                    quality_scale: scene_codec::quality_scale(quality),
+                    ..Default::default()
+                };
+                coder = Some((quality, scene_codec::Encoder::new(width, height, settings)));
+            }
+            let (_, encoder) = coder.as_mut().expect("made above");
+            let buffer = job
+                .request
+                .buffer(&job.streams.record)
+                .expect("record buffer attached");
+            let mut record = Vec::new();
+            // A new coder's first frame is a keyframe, whatever the pair's.
+            let summary = dma::read(buffer, |planes| {
+                encoder.encode(planes, pair.keyframe && !behind, behind.then_some(macroblocks / BEHIND_SHARE), &mut record)
+            })?;
+            // Previews are what give way while the coder is behind.
+            if job.preview && behind {
+                self.outputs.counters.count_preview(side, false);
+            } else if job.preview {
+                self.encode_preview(&mut compressor, &job)?;
+            }
+            if job.web && !behind {
+                self.encode_web(&mut compressor, &job)?;
+            }
+            let timestamp = self.timestamp(&job)?;
+            events
+                .send(Event::Encoded(side, job.request))
+                .map_err(|_| anyhow!("capture stopped"))?;
+            self.outputs.frames.send(Input::Frame(CameraFrame {
+                side,
+                timestamp,
+                pair: pair.index,
+                keyframe: summary.keyframe,
+                record: record.into(),
+            }))?;
+            slowest = slowest.max(started.elapsed());
+            if reported.elapsed() >= CODER_REPORT_INTERVAL {
+                tracing::info!(
+                    "{side:?} coder: slowest frame {} ms, at most {most_waiting} frames waiting, {behind_frames} coded behind",
+                    slowest.as_millis()
+                );
+                reported = Instant::now();
+                (slowest, most_waiting, behind_frames) = (Duration::ZERO, 0, 0);
+            }
+        }
+        bail!("job channel closed")
+    }
+
+    fn timestamp(&self, job: &Job) -> Result<Timestamp> {
+        let sensor_nanos = *job.request.metadata().get::<SensorTimestamp>()?;
+        Ok(self.clock.boottime_to_timestamp(sensor_nanos / 1000))
     }
 
     fn run_previews(&self, jobs: Receiver<Job>, events: Sender<Event>) -> Result<()> {
@@ -759,20 +950,13 @@ impl Encoder {
         bail!("preview job channel closed")
     }
 
-    fn encode_record(&self, compressor: &mut Compressor, job: &Job) -> Result<CameraFrame> {
-        let sensor_nanos = *job.request.metadata().get::<SensorTimestamp>()?;
-        let timestamp = self.clock.boottime_to_timestamp(sensor_nanos / 1000);
+    fn encode_full(&self, compressor: &mut Compressor, job: &Job) -> Result<Vec<u8>> {
         let buffer = job
             .request
             .buffer(&job.streams.record)
             .expect("record buffer attached");
         let quality = self.outputs.record_quality.load(Ordering::Relaxed).into();
-        let jpeg = compress(compressor, buffer, rig::RECORD_SIZE, quality)?.into();
-        Ok(CameraFrame {
-            side: job.side,
-            timestamp,
-            jpeg,
-        })
+        compress(compressor, buffer, rig::RECORD_SIZE, quality)
     }
 
     fn encode_preview(&self, compressor: &mut Compressor, job: &Job) -> Result<()> {
@@ -878,6 +1062,39 @@ fn compress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_frames_pair_with_the_other_cameras_nearest_and_keyframes_fall_together() {
+        let frame_nanos = rig::frame_micros() * 1000;
+        let mut pairer = CapturePairer::default();
+        let mut pairs = Vec::new();
+        let mut unpaired = Vec::new();
+        // The right camera runs a third of a frame behind, and its frame 5 is lost.
+        for n in 0..(2 * rig::KEYFRAME_INTERVAL as i64 + 3) {
+            for (side, nanos) in [(Side::Left, n * frame_nanos), (Side::Right, n * frame_nanos + frame_nanos / 3)] {
+                if side == Side::Right && n == 5 {
+                    continue;
+                }
+                let (paired, lost) = pairer.offer(side, (side, n), nanos);
+                pairs.extend(paired);
+                unpaired.extend(lost);
+            }
+        }
+        assert_eq!(unpaired, [(Side::Left, 5)]);
+        assert!(pairs.iter().all(|(_, [left, right])| left.0 == Side::Left && right.0 == Side::Right && left.1 == right.1));
+        assert!(pairs.iter().enumerate().all(|(i, (pair, _))| pair.index == i as u64));
+        let keyframes: Vec<i64> = pairs.iter().filter(|(pair, _)| pair.keyframe).map(|(_, [left, _])| left.1).collect();
+        let interval = rig::KEYFRAME_INTERVAL as i64;
+        // Counted in pairs, so the lost frame puts later keyframes a frame later.
+        assert_eq!(keyframes, [0, interval + 1, 2 * interval + 1]);
+        let (paired, _) = pairer.offer(Side::Left, (Side::Left, 1000), 1000 * frame_nanos);
+        assert!(paired.is_none());
+        assert_eq!(pairer.stop(), [(Side::Left, 1000)]);
+        let (paired, _) = pairer.offer(Side::Right, (Side::Right, 0), 0);
+        assert!(paired.is_none());
+        let (paired, _) = pairer.offer(Side::Left, (Side::Left, 0), 0);
+        assert!(paired.expect("paired").0.keyframe, "recording again starts with a keyframe");
+    }
 
     #[test]
     fn the_right_camera_picks_the_frames_nearest_the_left_cameras_picks() {

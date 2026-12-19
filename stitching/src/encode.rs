@@ -1,4 +1,4 @@
-//! Encoding stitched frames, or a camera's Motion JPEG, into an MP4, and
+//! Encoding stitched frames, or a camera's recorded frames, into an MP4, and
 //! decoding those MP4s back, with ffmpeg. On the GPU when this machine's
 //! ffmpeg can.
 
@@ -320,27 +320,38 @@ impl Drop for Encoder {
 /// How often encoding reports how far along it is.
 const ENCODE_PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
-/// Encodes concatenated baseline JPEGs into an H.264 MP4.
+/// How a camera's recorded frames are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameFormat {
+    /// A `scene-codec` stream.
+    Coded,
+    /// Concatenated baseline JPEGs, as cameras recorded before coding.
+    Jpeg,
+}
+
+/// Encodes a camera's recorded frames into an H.264 MP4.
 ///
 /// The samples stay full-range 4:2:0, which is how the cameras recorded
 /// them and how stitching reads them. `frames` is how many the recording
 /// says the file holds; a different count is logged and still encoded.
-pub fn encode_mjpeg(
+pub fn encode_footage(
     input: &Path,
+    format: FrameFormat,
     output: &Path,
     fps: u32,
     frames: u32,
     progress: impl Fn(f32),
 ) -> Result<()> {
-    let result = encode_mjpeg_file(input, output, fps, frames, &progress);
+    let result = encode_footage_file(input, format, output, fps, frames, &progress);
     if result.is_err() {
         let _ = std::fs::remove_file(output);
     }
     result
 }
 
-fn encode_mjpeg_file(
+fn encode_footage_file(
     input: &Path,
+    format: FrameFormat,
     output: &Path,
     fps: u32,
     frames: u32,
@@ -348,12 +359,25 @@ fn encode_mjpeg_file(
 ) -> Result<()> {
     let codec = Codec::best();
     let mut command = ffmpeg();
+    command.args(codec.input_args());
+    match format {
+        FrameFormat::Jpeg => {
+            command
+                .args(["-f", "mjpeg", "-color_range", "pc"])
+                .args(["-framerate", &fps.to_string()])
+                .arg("-i")
+                .arg(input);
+        }
+        FrameFormat::Coded => {
+            let (width, height) = rig::RECORD_SIZE;
+            command
+                .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-color_range", "pc"])
+                .args(["-video_size", &format!("{width}x{height}")])
+                .args(["-framerate", &fps.to_string()])
+                .args(["-i", "pipe:0"]);
+        }
+    }
     command
-        .args(codec.input_args())
-        .args(["-f", "mjpeg", "-color_range", "pc"])
-        .args(["-framerate", &fps.to_string()])
-        .arg("-i")
-        .arg(input)
         .args(["-fps_mode", "passthrough", "-an"])
         // The panorama is encoded again at the user's quality, so this copy stays fine.
         .args(codec.full_range_output_args(VideoQuality::VeryHigh))
@@ -368,13 +392,25 @@ fn encode_mjpeg_file(
             "mp4",
         ])
         .arg(output)
-        .stdin(Stdio::null())
+        .stdin(match format {
+            FrameFormat::Jpeg => Stdio::null(),
+            FrameFormat::Coded => Stdio::piped(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     priority::lower_process(&mut command);
     let mut child = command
         .spawn()
         .with_context(|| format!("encoding {}", input.display()))?;
+    // Decodes the stream into ffmpeg, as fast as ffmpeg takes it.
+    let feeder = match format {
+        FrameFormat::Jpeg => None,
+        FrameFormat::Coded => {
+            let stdin = child.stdin.take().context("ffmpeg's input")?;
+            let file = std::fs::File::open(input).with_context(|| format!("opening {}", input.display()))?;
+            Some(std::thread::spawn(move || decode_into(file, stdin)))
+        }
+    };
     let mut stdout = child.stdout.take().context("ffmpeg's progress")?;
     let mut stderr = child.stderr.take().context("ffmpeg's errors")?;
     let logged = Arc::new(Mutex::new(String::new()));
@@ -417,6 +453,12 @@ fn encode_mjpeg_file(
         }
     };
     encoding.join_pipes();
+    if let Some(feeder) = feeder {
+        feeder
+            .join()
+            .map_err(|_| anyhow::anyhow!("decoding panicked"))?
+            .with_context(|| format!("decoding {}", input.display()))?;
+    }
     if !status.success() {
         let errors = logged.lock().unwrap().clone();
         bail!("encoding failed ({status}): {}", errors.trim());
@@ -432,6 +474,30 @@ fn encode_mjpeg_file(
     }
     progress(1.0);
     Ok(())
+}
+
+/// Decodes a `scene-codec` stream from `file` into raw 4:2:0 frames on `to`.
+fn decode_into(file: std::fs::File, mut to: impl Write) -> Result<()> {
+    let mut file = std::io::BufReader::with_capacity(1 << 20, file);
+    let (width, height) = (rig::RECORD_SIZE.0 as usize, rig::RECORD_SIZE.1 as usize);
+    let mut decoder = scene_codec::Decoder::new();
+    let mut frame = vec![0u8; width * height * 3 / 2];
+    let mut record = Vec::new();
+    loop {
+        let mut length = [0u8; 4];
+        match file.read_exact(&mut length) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        record.resize(u32::from_le_bytes(length) as usize, 0);
+        file.read_exact(&mut record).context("a record cut short")?;
+        let (y, rest) = frame.split_at_mut(width * height);
+        let (u, v) = rest.split_at_mut(width * height / 4);
+        decoder.decode(&record, [y, u, v])?;
+        ensure!(decoder.size() == (width, height), "frames of {:?}, not the recording size", decoder.size());
+        to.write_all(&frame).context("handing frames to ffmpeg")?;
+    }
 }
 
 fn note_encoded_frames(buffer: &mut String, frames: &AtomicU64) {
@@ -648,6 +714,36 @@ impl Drop for DecodedVideo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coded_stream_decodes_to_a_raw_frame_for_each_record() {
+        let (width, height) = (rig::RECORD_SIZE.0 as usize, rig::RECORD_SIZE.1 as usize);
+        let frame_bytes = width * height * 3 / 2;
+        let frames: Vec<Vec<u8>> = (0..2u32)
+            .map(|t| (0..frame_bytes as u32).map(|i| ((i % 251) + t * 7) as u8).collect())
+            .collect();
+        let mut encoder = scene_codec::Encoder::new(width, height, Default::default());
+        let mut stream = Vec::new();
+        for (t, frame) in frames.iter().enumerate() {
+            let (y, rest) = frame.split_at(width * height);
+            let (u, v) = rest.split_at(width * height / 4);
+            encoder.encode([y, u, v], t == 0, None, &mut stream);
+        }
+        stream.extend_from_slice(&scene_codec::REPEAT_RECORD);
+        let path = std::env::temp_dir().join(format!("coded-footage-test-{}", std::process::id()));
+        std::fs::write(&path, &stream).unwrap();
+        let mut raw = Vec::new();
+        decode_into(std::fs::File::open(&path).unwrap(), &mut raw).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(raw.len(), 3 * frame_bytes);
+        assert_eq!(raw[frame_bytes..2 * frame_bytes], raw[2 * frame_bytes..], "a repeat is its frame again");
+        let mut decoder = scene_codec::Decoder::new();
+        let mut first = vec![0u8; frame_bytes];
+        let (y, rest) = first.split_at_mut(width * height);
+        let (u, v) = rest.split_at_mut(width * height / 4);
+        decoder.decode(scene_codec::frames(&stream).next().unwrap().unwrap(), [y, u, v]).unwrap();
+        assert!(raw[..frame_bytes] == first[..]);
+    }
 
     #[test]
     fn video_quality_sets_each_encoders_quantizer() {
