@@ -1,10 +1,9 @@
 //! What the camera reports about itself with each poll for instructions:
 //! the Pi's CPU, memory, disk and temperature, how many frames each camera
-//! dropped, the match being recorded and how far back its footage held in
-//! memory reaches, where autofocusing put the lenses, and the network link
-//! that reaches the base station. Also logs how loaded the Pi is.
+//! dropped, what of its stream the base station has yet to take, where
+//! autofocusing put the lenses, and the network link that reaches the base
+//! station. Also logs how loaded the Pi is.
 
-use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -17,7 +16,7 @@ use std::path::{Path, PathBuf};
 use protocol::{AutofocusOutcome, CameraStats, FrameCounts, Link, Memory, Side};
 use tokio::sync::watch;
 
-use crate::recorder::OpenMatch;
+use crate::queue::SendQueue;
 
 const CPU_TIMES_FILE: &str = "/proc/stat";
 const MEMORY_FILE: &str = "/proc/meminfo";
@@ -32,8 +31,6 @@ pub struct FrameCounters([SideCounters; 2]);
 struct SideCounters {
     captured: AtomicU64,
     dropped: AtomicU64,
-    previews: AtomicU64,
-    previews_dropped: AtomicU64,
 }
 
 impl FrameCounters {
@@ -45,20 +42,10 @@ impl FrameCounters {
         counters.dropped.fetch_add(dropped, Ordering::Relaxed);
     }
 
-    pub fn count_preview(&self, side: Side, sent: bool) {
-        let counters = &self.0[side.index()];
-        counters.previews.fetch_add(1, Ordering::Relaxed);
-        if !sent {
-            counters.previews_dropped.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     fn totals(&self) -> [FrameCounts; 2] {
         self.0.each_ref().map(|counters| FrameCounts {
             captured: counters.captured.load(Ordering::Relaxed),
             dropped: counters.dropped.load(Ordering::Relaxed),
-            previews: counters.previews.load(Ordering::Relaxed),
-            previews_dropped: counters.previews_dropped.load(Ordering::Relaxed),
         })
     }
 }
@@ -67,7 +54,7 @@ impl FrameCounters {
 pub struct Reporter {
     counters: Arc<FrameCounters>,
     autofocus: watch::Receiver<Option<AutofocusOutcome>>,
-    open_match: watch::Receiver<Option<OpenMatch>>,
+    queue: Arc<SendQueue>,
     capturing_audio: Arc<AtomicBool>,
     /// Where recordings are kept, whose disk is reported.
     recordings: PathBuf,
@@ -79,14 +66,14 @@ impl Reporter {
     pub fn new(
         counters: Arc<FrameCounters>,
         autofocus: watch::Receiver<Option<AutofocusOutcome>>,
-        open_match: watch::Receiver<Option<OpenMatch>>,
+        queue: Arc<SendQueue>,
         capturing_audio: Arc<AtomicBool>,
         recordings: PathBuf,
     ) -> Reporter {
         Reporter {
             counters,
             autofocus,
-            open_match,
+            queue,
             capturing_audio,
             recordings,
             cpu_times: read_cpu_times(),
@@ -100,7 +87,6 @@ impl Reporter {
             .zip(cpu_times)
             .and_then(|(before, now)| now.busy_share_since(&before));
         self.cpu_times = cpu_times;
-        let open_match = self.open_match.borrow().clone();
         CameraStats {
             cpu,
             memory: read_memory(),
@@ -110,8 +96,7 @@ impl Reporter {
                 .and_then(|text| parse_temperature(&text)),
             frames: self.counters.totals(),
             autofocus: *self.autofocus.borrow(),
-            buffer: open_match.as_ref().map(|open_match| open_match.window),
-            recording: open_match.map(|open_match| open_match.match_id),
+            backlog: self.queue.backlog(),
             link: read_link(base_url),
             capturing_audio: self.capturing_audio.load(Ordering::Relaxed),
         }
@@ -259,60 +244,6 @@ fn parse_temperature(text: &str) -> Option<f64> {
     Some(text.trim().parse::<f64>().ok()? / 1000.0)
 }
 
-/// Uploads wait above this share of the CPU, so recording keeps the cores.
-const UPLOAD_CPU_LIMIT: f64 = 0.9;
-/// Uploads wait when less than this much memory is available: well under the
-/// recorder's `MEMORY_RESERVE`, which the frames waiting in memory leave
-/// available, so only a real shortage stops them. An upload itself takes a
-/// few MB; the file it reads is page cache, which counts as available.
-const UPLOAD_MEMORY_FLOOR: u64 = 64 << 20;
-
-/// Whether the Pi is too busy for an upload to run alongside recording.
-pub struct Pressure {
-    cpu: Option<CpuTimes>,
-}
-
-/// What the Pi is short of.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Shortage {
-    /// The share of the CPU busy since the previous check.
-    Cpu(f64),
-    /// The bytes of memory available.
-    Memory(u64),
-}
-
-impl fmt::Display for Shortage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Shortage::Cpu(share) => write!(formatter, "the CPU is {:.0}% busy", share * 100.0),
-            Shortage::Memory(bytes) => write!(formatter, "only {} MiB of memory is available", bytes >> 20),
-        }
-    }
-}
-
-impl Pressure {
-    pub fn new() -> Self {
-        Pressure { cpu: read_cpu_times() }
-    }
-
-    /// CPU use since the previous check, or else the memory available now,
-    /// if either leaves too little for an upload.
-    pub fn shortage(&mut self) -> Option<Shortage> {
-        let cpu_times = read_cpu_times();
-        let busy = self
-            .cpu
-            .zip(cpu_times)
-            .and_then(|(before, now)| now.busy_share_since(&before));
-        self.cpu = cpu_times;
-        if let Some(share) = busy.filter(|&share| share >= UPLOAD_CPU_LIMIT) {
-            return Some(Shortage::Cpu(share));
-        }
-        available_memory()
-            .filter(|&available| available < UPLOAD_MEMORY_FLOOR)
-            .map(Shortage::Memory)
-    }
-}
-
 /// How often [`log_load`] logs, and how often it samples within that.
 const LOAD_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const LOAD_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -402,24 +333,9 @@ mod tests {
         counters.count_capture(Side::Left, 0);
         counters.count_capture(Side::Left, 2);
         counters.count_capture(Side::Right, 0);
-        counters.count_preview(Side::Right, true);
-        counters.count_preview(Side::Right, false);
         assert_eq!(
             counters.totals(),
-            [
-                FrameCounts {
-                    captured: 2,
-                    dropped: 2,
-                    previews: 0,
-                    previews_dropped: 0,
-                },
-                FrameCounts {
-                    captured: 1,
-                    dropped: 0,
-                    previews: 2,
-                    previews_dropped: 1,
-                },
-            ]
+            [FrameCounts { captured: 2, dropped: 2 }, FrameCounts { captured: 1, dropped: 0 }]
         );
     }
 

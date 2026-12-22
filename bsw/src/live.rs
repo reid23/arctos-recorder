@@ -1,12 +1,11 @@
-//! A camera's live previews: stitched into a panorama preview here when
-//! stitching locally, or forwarded to the cloud server to be stitched and
-//! restreamed there.
+//! A camera's live frames (see [`crate::decoding`]): stitched into a
+//! panorama here when stitching locally, or forwarded to the cloud server to
+//! be stitched and restreamed there.
 
 use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use protocol::rig;
 use stitching::cloud::{CloudTraffic, LiveConfig, LiveUpdate};
@@ -17,12 +16,11 @@ use stitching::restream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
-use turbojpeg::Decompressor;
 
 use crate::cloud::Cloud;
-use crate::hub::{CameraLink, Hub, StereoPreview};
+use crate::hub::{CameraLink, Hub};
 use crate::server::Feed;
 use crate::settings::{Settings, Stitching};
 
@@ -80,10 +78,9 @@ async fn show_overlay(
     );
 }
 
-/// Stitches the previews into [`CameraLink::panorama`] while stitching
+/// Stitches the live frames into [`CameraLink::panorama`] while stitching
 /// them locally (see [`Settings::stitches_live_locally`]) or calibrating
-/// the camera. The GPU is only set up once it is
-/// needed.
+/// the camera. The GPU is only set up once it is needed.
 fn stitch_locally(
     runtime: &Handle,
     hub: &Hub,
@@ -92,34 +89,17 @@ fn stitch_locally(
     overlay: &watch::Receiver<Option<Arc<PlacedImage>>>,
 ) -> Result<()> {
     let mut config = link.stitch.subscribe();
-    let mut previews = link.live.subscribe();
+    let mut frames = link.live.subscribe();
     let mut stitcher: Option<LiveStitcher> = None;
-    let mut decompressors = [Decompressor::new()?, Decompressor::new()?];
-    let mut frame: Option<StereoYuv> = None;
-
     loop {
-        let preview = match runtime.block_on(previews.recv()) {
-            Ok(preview) => preview,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                let Some(preview) = newest_preview(&mut previews) else {
-                    continue;
-                };
-                preview
-            }
-            Err(error) => return Err(error.into()),
+        let Some(frame) = runtime.block_on(newest(&mut frames)) else {
+            return Ok(());
         };
-        if !hub.settings.borrow().stitches_live_locally(camera)
-            && !hub.calibrating.borrow().contains(camera)
-        {
+        if !hub.settings.borrow().stitches_live_locally(camera) && !hub.calibrating.borrow().contains(camera) {
             continue;
         }
-        let Some(preview_size) = live::pair_size([&preview.jpegs[0], &preview.jpegs[1]])? else {
-            continue;
-        };
         let size = hub.settings.borrow().live_size(camera);
-        if stitcher.as_ref().is_some_and(|stitcher| {
-            (stitcher.preview_size(), stitcher.output_size()) != (preview_size, size)
-        }) {
+        if stitcher.as_ref().is_some_and(|stitcher| stitcher.output_size() != size) {
             stitcher = None;
         }
         let stitcher = match &mut stitcher {
@@ -131,40 +111,27 @@ fn stitch_locally(
                 }
                 stitcher
             }
-            None => stitcher.insert(LiveStitcher::new(
-                &config.borrow_and_update(),
-                preview_size,
-                size,
-            )?),
+            None => stitcher.insert(LiveStitcher::new(&config.borrow_and_update(), frame.preview_size(), size)?),
         };
-        if frame.as_ref().is_some_and(|frame| frame.preview_size() != preview_size) {
-            frame = None;
-        }
-        let frame = frame.get_or_insert_with(|| StereoYuv::new(preview_size));
-        decode(&mut decompressors, frame, &preview.jpegs)?;
         let overlay = overlay.borrow().clone();
-        let jpeg = stitcher.stitch(frame, overlay.as_ref())?;
+        let jpeg = stitcher.stitch(&frame, overlay.as_ref())?;
         link.panorama.send_replace(Some(jpeg));
     }
 }
 
-fn newest_preview(receiver: &mut tokio::sync::broadcast::Receiver<StereoPreview>) -> Option<StereoPreview> {
-    let mut newest = None;
-    while let Ok(preview) = receiver.try_recv() {
-        newest = Some(preview);
+/// The next live frame, or the newest if some were missed; `None` once
+/// there will be no more.
+async fn newest(frames: &mut broadcast::Receiver<Arc<StereoYuv>>) -> Option<Arc<StereoYuv>> {
+    loop {
+        match frames.recv().await {
+            Ok(frame) => return Some(frame),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
     }
-    newest
 }
 
-fn decode(
-    decompressors: &mut [Decompressor; 2],
-    frame: &mut StereoYuv,
-    [left, right]: &[Bytes; 2],
-) -> Result<()> {
-    frame.decode(decompressors, [left, right])
-}
-
-/// Where to forward the previews to, if anywhere.
+/// Where to forward the live frames to, if anywhere.
 #[derive(Clone, PartialEq)]
 struct Forwarding {
     cloud: crate::settings::CloudSettings,
@@ -187,9 +154,9 @@ impl Forwarding {
     }
 }
 
-/// Forwards the previews to the cloud server while stitching in the cloud
-/// and restreaming, reconnecting whenever where to forward them or their
-/// size changes. Overlay changes go over the open connection.
+/// Forwards the live frames to the cloud server while stitching in the cloud
+/// and restreaming, reconnecting whenever where to forward them changes.
+/// Overlay changes go over the open connection.
 async fn forward_to_cloud(hub: Arc<Hub>, camera: String, link: Arc<CameraLink>) {
     let mut settings = hub.settings.subscribe();
     loop {
@@ -223,7 +190,8 @@ async fn forward_to_cloud(hub: Arc<Hub>, camera: String, link: Arc<CameraLink>) 
     }
 }
 
-/// Forwards previews until something fails or the destination changes.
+/// Forwards live frames, at full resolution, until something fails or the
+/// destination changes.
 async fn forward(
     camera: &str,
     link: &CameraLink,
@@ -231,22 +199,8 @@ async fn forward(
     mut settings: watch::Receiver<Settings>,
     network: Arc<crate::network::Network>,
 ) -> Result<()> {
-    let mut previews = link.live.subscribe();
-    let first = loop {
-        match previews.recv().await {
-            Ok(preview) => break preview,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                if let Some(preview) = newest_preview(&mut previews) {
-                    break preview;
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let Some(source_size) = live::pair_size([&first.jpegs[0], &first.jpegs[1]])? else {
-        anyhow::bail!("the camera preview sizes differ");
-    };
-    let preview_size = rig::DEFAULT_PREVIEW_SIZE;
+    let mut frames = link.live.subscribe();
+    let preview_size = rig::RECORD_SIZE;
 
     let cloud = Cloud::new(&forwarding.cloud, network.cloud());
     let (mut socket, _) = tokio_tungstenite::connect_async(cloud.live_request(camera)?).await?;
@@ -265,15 +219,12 @@ async fn forward(
     socket.send(Message::text(config)).await?;
     tracing::info!("forwarding {camera} to the cloud");
 
-    let frame = StereoYuv::new(source_size);
-    let (width, height) = frame.stacked_size();
+    let (width, height) = StereoYuv::new(preview_size).stacked_size();
     let fps = live::FPS.to_string();
     let encoding = LiveEncoding::find().await?;
-    let scale = format!(
-        "scale={}:{}:in_range=pc:out_range=pc",
-        preview_size.0,
-        preview_size.1 * 2
-    );
+    // Keeps full-range samples, which the encoder's pixel format would
+    // otherwise be reached by crushing to limited range.
+    let scale = "scale=in_range=pc:out_range=pc".to_owned();
     let mut output_args: Vec<String> = encoding.output_args.iter().map(|argument| argument.to_string()).collect();
     if let Some(filter) = output_args.iter().position(|argument| argument == "-vf") {
         output_args[filter + 1] = format!("{scale},{}", output_args[filter + 1]);
@@ -316,42 +267,10 @@ async fn forward(
     let (sink, mut incoming) = socket.split();
     let sink = tokio::sync::Mutex::new(sink);
     let compose = async {
-        let mut decoder = ([Decompressor::new()?, Decompressor::new()?], frame);
-        let mut first = Some(first);
-        loop {
-            let preview = match first.take() {
-                Some(preview) => preview,
-                None => match previews.recv().await {
-                    Ok(preview) => preview,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let Some(preview) = newest_preview(&mut previews) else {
-                            continue;
-                        };
-                        preview
-                    }
-                    Err(error) => return Err(error.into()),
-                },
-            };
-            match live::pair_size([&preview.jpegs[0], &preview.jpegs[1]])? {
-                Some(size) if size == source_size => {}
-                Some((width, height)) => {
-                    tracing::info!("{camera}'s previews are now {width} by {height}");
-                    return Ok(());
-                }
-                None => continue,
-            }
-            let decoded;
-            (decoded, decoder) = tokio::task::spawn_blocking(move || {
-                let (mut decompressors, mut frame) = decoder;
-                let decoded = decode(&mut decompressors, &mut frame, &preview.jpegs);
-                (decoded, (decompressors, frame))
-            })
-            .await?;
-            decoded?;
-            raw.write_all(decoder.1.bytes())
-                .await
-                .context("encoder stopped")?;
+        while let Some(frame) = newest(&mut frames).await {
+            raw.write_all(frame.bytes()).await.context("encoder stopped")?;
         }
+        Ok(())
     };
     let send = async {
         let mut chunk = vec![0; 1 << 16];

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::clock::Clock;
-use crate::recorder::{Input, MANIFEST_FILE};
+use recorder::{Input, MANIFEST_FILE};
 use crate::setup::{self, KeptSetup};
 
 pub const SESSION_FILE: &str = "session.json";

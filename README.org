@@ -171,23 +171,39 @@ reasonable quality level), this is 0.67Gbps of data to store. If we
 take $\Delta t = 10\mathrm{s}$, we get that our buffer will be
 836MB. We have 2gb of ram, so this should be feasible.
 
-Each point gets uploaded to the base station once it ends, while the
-match goes on recording. Once the match ends and the base station
-confirms receipt of all of it, the files are deleted from the camera.
+(That was the first design. Now the cameras send everything, and the
+base station keeps the play: see below.)
 
-The cameras code what they record with =scene-codec=, written for
-this: each frame is coded against the camera's picture of the scene so
-far, following its sway, so what stays still costs almost nothing and
-what only the sensor's noise changes is never sent. Footage stays at
-least as close to the scene as a JPEG of the same quality, in around a
-tenth of the space, coded in real time on a core per camera. The two
-cameras' frames are paired as they are captured and both get a
-keyframe every second, so a point's footage starts up to a second
-before its margin. If a camera's coder falls behind, as when the whole
-picture changes at once, it codes part of each frame and lets the rest
-follow over the next few, and skips previews, rather than drop frames.
-The base station decodes the footage into its MP4s. To turn
-a file from a standalone session into raw frames for ffmpeg:
+The cameras code every frame with =scene-codec=, written for this: each
+frame is coded against the camera's picture of the scene so far,
+following its sway, so what stays still costs almost nothing and what
+only the sensor's noise changes is never sent. Footage stays at least as
+close to the scene as a JPEG of the same quality, in around a tenth of
+the space, coded in real time on a core per camera. The two cameras'
+frames are paired as they are captured and both get a keyframe every
+second. If a camera's coder falls behind, as when the whole picture
+changes at once, it codes part of each frame and lets the rest follow
+over the next few, rather than drop frames.
+
+A connected camera streams every frame, both sides at full resolution
+and rate, with its microphone's audio, to the base station over one
+WebSocket: typically 25 to 40 Mbps, at most some 150 Mbps. The stream is
+the live view, the live stream and the recording. Each message waits in
+the camera's memory until the base station acknowledges it; while the
+link is slow or down, the oldest spill to the camera's disk and are sent
+once it recovers, so nothing is lost, and the live view runs late until
+the stream catches up. What waits longer than ten minutes is dropped. A
+camera that has lost the base station for longer stops coding.
+
+The base station keeps the play of each match from each camera's stream
+as Arctos says, the way the cameras used to: frames wait in memory for
+the buffer, then are kept, discarded, or written until a confirmation
+decides them. A point's footage starts at the keyframe at or before its
+margin, so up to a second early. After a lost link, changes to what to
+record wait until the camera's stream reaches them, so a match isn't
+finished before its footage arrives. Each finished match goes into the
+recordings folder, a file per segment, and on to the jobs, which decode
+it into MP4s. To turn a file into raw frames for ffmpeg:
 =cargo run --release -p scene-codec --example decode -- left.scene=.
 
 *** =bsw= logic
@@ -298,13 +314,12 @@ network access the first time bsw runs.
 
 In the app's Settings, sign in with Arctos (as an organizer of the
 tournament) and enter the tournament slug. Cameras show up under Cameras
-while they are on the network; assign each a field and it records that
-field's matches. A camera keeps recording a match until it hears the
-match ended; if it records one its field isn't (say the base station
-restarted and missed the end), its box says so, and Stop recording
-finishes it with the points it knows. The camera uploads each point
-once it ends, and when the match ends
-the base station stitches it (or has the cloud server stitch it) and
+while they are on the network; assign each a field and its footage of
+that field's matches is recorded. A camera's recording of a match goes
+on until Arctos says the match ended; if it records one its field isn't
+(say the base station restarted and missed the end), its box says so,
+and Stop recording finishes it with the points it knows. When the match
+ends the base station stitches it (or has the cloud server stitch it) and
 uploads it to the match on Arctos (see Jobs). One recording can be
 stitched while another uploads, and stitching gives way to the live
 previews, so it slows down while they are being stitched. The recording
@@ -330,23 +345,20 @@ stitched live preview can be live streamed, as chosen in its box:
   other programs' loopback devices, such as a phone webcam's, need their
   own labels there too), then choose one in the camera's box.
 
-Only a camera live streaming (or being calibrated) streams its previews
-and audio to the base station, leaving the network to the uploads;
-otherwise its box shows the last preview, and Request preview has it
-send a new one. Test mic has the camera send its audio for the test, and
-the mic box turns red while the camera can't capture the microphone.
+The base station decodes every frame of a camera while it live streams
+or is being calibrated, both sides in parallel, at full resolution
+(2304 by 1296 a side) and rate (56 fps); that takes about a core of the
+base station a camera. Otherwise it decodes only the camera's keyframes,
+so its box's previews change once a second. A live view starts at the
+camera's next keyframe, at most a second away. Test mic plays the
+camera's audio, and the mic box turns red while the camera can't capture
+the microphone.
 
-*Stream only* in a camera's box has it record no matches and instead
-stream every frame at full resolution (2304 by 1296 a side, 56 fps) all
-the time, about 550 Mbps at the default quality: within a camera's
-gigabit link, but two such cameras fill a gigabit base station port.
+*Stream only* in a camera's box has its footage recorded for no match,
+while it streams as any camera does.
 
 The Live Stream settings set the width of the stitched live previews and
-the streams' bitrate, and the size and JPEG quality of the previews the
-cameras send, which are stitched into them. Bigger, finer camera frames
-make sharper streams but take more of the cameras' CPU and of the
-network. A camera recording a match changes size once the match ends,
-and its previews pause for a moment while it does.
+the streams' bitrate.
 
 Under Resource Usage in the Settings:
 
@@ -358,25 +370,25 @@ Under Resource Usage in the Settings:
 The cloud server uploads what it stitches, so when stitching in the cloud
 the two are one option, *Stitch and upload later*.
 
-Under Recordings, *JPEG quality* is how finely the cameras compress the
-frames they record: they keep the detail a JPEG of that quality would
-(higher makes bigger uploads), and *Video quality* is how finely
-stitched videos are compressed, wherever they are stitched. *Before
-points* and *After points* are how much of what happens around each
-point the videos include. The cameras hold every frame for *Camera
-buffer* before keeping or discarding it, so it has to be longer than
-Before points by however long Arctos takes to tell them a point has
-started (each camera's *Point delay* in Performance: the base station
-reads the scoreboard twice a second, keeps its clock matched to Arctos's
-the way referees' phones do, and hands a new point to the cameras at once);
-a longer one
-takes more of their memory. Before points is kept shorter than Camera
-buffer; they default to 3 and 6 seconds.
+Under Recordings, *JPEG quality* is how finely the cameras code their
+frames: they keep the detail a JPEG of that quality would (higher takes
+more of the network), and *Video quality* is how finely stitched videos
+are compressed, wherever they are stitched. *Before points* and *After
+points* are how much of what happens around each point the videos
+include. The base station holds every camera's frames for *Buffer*
+before keeping or discarding them, so it has to be longer than Before
+points by however long Arctos takes to tell it a point has started
+(*Point delay* in Performance: the base station reads the scoreboard
+twice a second and keeps its clock matched to Arctos's the way referees'
+phones do); a longer one takes more of its memory, some 5 MB a second a
+camera. Before points is kept shorter than Buffer; they default to 3 and
+6 seconds.
 
 Window > Performance opens a pane on the left showing this computer's
 CPU, memory and NVIDIA GPU use, and each online camera's CPU, memory,
-disk, temperature, how late the start of a point typically reaches it,
-and the share of frames it lost over the last 10 seconds.
+disk, temperature, how far behind its stream is, how late the start of
+a point typically reaches the base station, and the share of frames it
+lost over the last 10 seconds.
 Window > Logs shows the app's recent log output below it, newest first,
 to search by several terms at once; the packaged app's output appears nowhere
 else.

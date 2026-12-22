@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["protocol", "arctos", "stitching", "calibration", "csw", "bsw", "ssw", "scene-codec"]
-default-members = ["protocol", "arctos", "stitching", "calibration", "bsw", "ssw", "scene-codec"]
+members = ["protocol", "arctos", "stitching", "calibration", "csw", "bsw", "ssw", "scene-codec", "recorder"]
+default-members = ["protocol", "arctos", "stitching", "calibration", "bsw", "ssw", "scene-codec", "recorder"]
 
 [workspace.package]
 edition = "2024"
@@ -15,6 +15,7 @@ arctos = { path = "arctos" }
 stitching = { path = "stitching" }
 calibration = { path = "calibration" }
 scene-codec = { path = "scene-codec" }
+recorder = { path = "recorder" }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1"
@@ -34,3 +35,8 @@ turbojpeg = "1.5"
 
 [profile.release]
 debug = "line-tables-only"
+
+# Decoding the cameras' streams live needs the codec optimized, even in
+# debug builds of the base station.
+[profile.dev.package.scene-codec]
+opt-level = 3

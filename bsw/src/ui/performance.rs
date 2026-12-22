@@ -1,6 +1,8 @@
 //! How this computer and the online cameras are doing (see
 //! [`crate::performance`]).
 
+use arctos::timestamp;
+use chrono::Utc;
 use dioxus::prelude::*;
 use protocol::Memory;
 
@@ -87,16 +89,20 @@ fn Camera(usage: CameraUsage) -> Element {
             None => rsx! { Unknown { label: "Temperature" } },
         }
         div { class: "row",
-            title: "How far back the footage the camera holds in memory reaches, for points that start late. Less than the camera buffer setting when the camera is short on memory.",
-            span { class: "label", "Buffer" }
-            match usage.buffer {
-                Some(buffer) => rsx! { span { "{buffer.as_secs_f64():.1} s" } },
-                None => rsx! { span { class: "muted", "Not recording" } },
+            title: "What the camera has coded that hasn't reached this computer yet, as after a lost link. It catches up as fast as the network allows.",
+            span { class: "label", "Behind" }
+            match usage.backlog.oldest {
+                Some(oldest) => rsx! {
+                    span {
+                        "{timestamp(Utc::now()).micros_since(oldest).max(0) as f64 / 1e6:.1} s, {usage.backlog.bytes as f64 / 1e6:.0} MB"
+                    }
+                },
+                None => rsx! { span { class: "muted", "Caught up" } },
             }
         }
         div { class: "row",
-            title: "How late the start of a point typically reaches the camera: the median of its last {DELAYED_POINTS} \
-                    points. The camera buffer must exceed Before points by at least this, or the footage before \
+            title: "How late the start of a point typically reaches this computer: the median of the last {DELAYED_POINTS} \
+                    points. The buffer must exceed Before points by at least this, or the footage before \
                     points is cut short",
             span { class: "label", "Point delay" }
             match usage.point_delay {
@@ -114,12 +120,6 @@ fn Camera(usage: CameraUsage) -> Element {
                 td { "Frames" }
                 for loss in usage.losses {
                     td { {loss_share(loss.dropped)} }
-                }
-            }
-            tr { title: "Previews the camera didn't encode or this computer didn't take in time, which only make the live view stutter",
-                td { "Previews" }
-                for loss in usage.losses {
-                    td { {loss_share(loss.previews_dropped)} }
                 }
             }
         }

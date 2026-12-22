@@ -26,7 +26,7 @@ use crate::hub::{CameraLink, Hub};
 
 /// What the board's corners are measured in, whatever size the previews
 /// they were found in.
-pub const SIGHTING_SIZE: (u32, u32) = rig::DEFAULT_PREVIEW_SIZE;
+pub const SIGHTING_SIZE: (u32, u32) = rig::PREVIEW_SIZE;
 /// A board anyone can print: 9 by 7 squares.
 pub const DEFAULT_BOARD: Board = Board {
     columns: 8,
@@ -802,7 +802,7 @@ mod tests {
         let lens = Lens::nominal().scaled_to(SIGHTING_SIZE.0, SIGHTING_SIZE.1);
         let directions = [Vector3::new(0.3, -0.2, 1.0), Vector3::new(-1.0, 0.4, 0.5)];
         let expected: Corners = directions.iter().map(|direction| lens.project(direction).unwrap()).collect();
-        for (width, height) in rig::PREVIEW_SIZES {
+        for (width, height) in [rig::PREVIEW_SIZE, rig::RECORD_SIZE] {
             let seen: Corners =
                 directions.iter().map(|direction| lens.scaled_to(width, height).project(direction).unwrap()).collect();
             let moved = rescaled(&seen, (width, height), SIGHTING_SIZE);

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use nvml_wrapper::Nvml;
 use nvml_wrapper::error::NvmlError;
-use protocol::{CameraStats, Directive, FrameCounts, Memory, Timestamp};
+use protocol::{Backlog, CameraStats, Directive, FrameCounts, Memory, Timestamp};
 use sysinfo::System;
 use tokio::time::MissedTickBehavior;
 
@@ -54,8 +54,8 @@ pub struct CameraUsage {
     /// Of the disk it keeps recordings on.
     pub disk: Option<Memory>,
     pub temperature: Option<f64>,
-    /// See [`CameraStats::buffer`].
-    pub buffer: Option<Duration>,
+    /// See [`CameraStats::backlog`].
+    pub backlog: Backlog,
     /// See [`PointDelays::typical`].
     pub point_delay: Option<Duration>,
     /// Indexed by [`protocol::Side::index`], as the sides are shown.
@@ -69,7 +69,7 @@ impl CameraUsage {
             memory: stats.memory,
             disk: stats.disk,
             temperature: stats.temperature,
-            buffer: stats.buffer,
+            backlog: stats.backlog,
             point_delay,
             losses,
         }
@@ -81,13 +81,10 @@ impl CameraUsage {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameLoss {
     pub dropped: Option<f64>,
-    /// Of the previews, which the camera didn't encode or the base station
-    /// didn't take in time.
-    pub previews_dropped: Option<f64>,
 }
 
-/// How late the starts of points reach a camera: from a point's start to the
-/// camera's first instructions that include it.
+/// How late the starts of points reach this computer: from a point's start
+/// to the first directive for a camera's recording that includes it.
 #[derive(Default)]
 pub struct PointDelays {
     /// The match the camera was last told about, and how many of its points.
@@ -97,10 +94,10 @@ pub struct PointDelays {
 }
 
 impl PointDelays {
-    /// Notes the points of the `directive` a camera is given `now`,
-    /// returning the delay of each point that just started, by its number
-    /// in the match. Points first heard of already over, or with the
-    /// match, don't count: their delay isn't the camera's.
+    /// Notes the points of the `directive` a camera's recording is given
+    /// `now`, returning the delay of each point that just started, by its
+    /// number in the match. Points first heard of already over, or with the
+    /// match, don't count: their delay isn't Arctos's.
     pub fn tell(&mut self, directive: &Directive, now: Timestamp) -> Vec<(usize, Duration)> {
         let (Directive::Record { match_id, play } | Directive::Finalize { match_id, play }) = directive else {
             return Vec::new();
@@ -145,7 +142,7 @@ impl FrameHistory {
         let restarted = self.0.back().is_some_and(|(_, last)| {
             last.iter()
                 .zip(&counts)
-                .any(|(last, now)| now.captured < last.captured || now.previews < last.previews)
+                .any(|(last, now)| now.captured < last.captured)
         });
         if restarted {
             self.0.clear();
@@ -160,7 +157,6 @@ impl FrameHistory {
             let since = |count: fn(&FrameCounts) -> u64| count(&last).saturating_sub(count(&first));
             FrameLoss {
                 dropped: share(since(|c| c.dropped), since(|c| c.captured + c.dropped)),
-                previews_dropped: share(since(|c| c.previews_dropped), since(|c| c.previews)),
             }
         })
     }
@@ -269,13 +265,8 @@ mod tests {
         assert_eq!(delays.typical(), Some(Duration::from_millis(2500)));
     }
 
-    fn counts(captured: u64, dropped: u64, previews: u64, previews_dropped: u64) -> [FrameCounts; 2] {
-        let side = FrameCounts {
-            captured,
-            dropped,
-            previews,
-            previews_dropped,
-        };
+    fn counts(captured: u64, dropped: u64) -> [FrameCounts; 2] {
+        let side = FrameCounts { captured, dropped };
         [side, FrameCounts { dropped: 0, ..side }]
     }
 
@@ -284,31 +275,26 @@ mod tests {
         let start = Instant::now();
         let second = |seconds: u64| start + Duration::from_secs(seconds);
         let mut history = FrameHistory::default();
-        let unmeasured = FrameLoss {
-            dropped: None,
-            previews_dropped: None,
-        };
-        assert_eq!(history.add(second(0), counts(0, 0, 0, 0)), [unmeasured; 2]);
-        let losses = history.add(second(1), counts(54, 2, 28, 7));
+        let unmeasured = FrameLoss { dropped: None };
+        assert_eq!(history.add(second(0), counts(0, 0)), [unmeasured; 2]);
+        let losses = history.add(second(1), counts(54, 2));
         assert_eq!(losses[0].dropped, Some(2.0 / 56.0));
-        assert_eq!(losses[0].previews_dropped, Some(0.25));
         assert_eq!(losses[1].dropped, Some(0.0));
         for seconds in 2..=10 {
-            history.add(second(seconds), counts(54 * seconds, 2, 28 * seconds, 7));
+            history.add(second(seconds), counts(54 * seconds, 2));
         }
-        let losses = history.add(second(11), counts(54 * 11 + 2, 2, 28 * 11, 7));
+        let losses = history.add(second(11), counts(54 * 11 + 2, 2));
         assert_eq!(losses[0].dropped, Some(0.0), "the drops in the first second are out of the window");
-        assert_eq!(losses[0].previews_dropped, Some(0.0));
     }
 
     #[test]
     fn a_restarted_camera_is_measured_afresh() {
         let start = Instant::now();
         let mut history = FrameHistory::default();
-        history.add(start, counts(1000, 0, 500, 0));
-        let losses = history.add(start + Duration::from_secs(1), counts(50, 6, 25, 0));
+        history.add(start, counts(1000, 0));
+        let losses = history.add(start + Duration::from_secs(1), counts(50, 6));
         assert_eq!(losses[0].dropped, None);
-        let losses = history.add(start + Duration::from_secs(2), counts(104, 8, 52, 0));
+        let losses = history.add(start + Duration::from_secs(2), counts(104, 8));
         assert_eq!(losses[0].dropped, Some(2.0 / 56.0));
     }
 }

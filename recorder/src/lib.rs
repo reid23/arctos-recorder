@@ -1,11 +1,12 @@
-//! Turns the stream of frames into per-match recordings of just the play.
+//! Turns a rig's stream of coded frame pairs into per-match recordings of
+//! just the play: on the base station, of every camera's stream, and on a
+//! camera recording on its own.
 //!
-//! Frames wait in memory for the buffer interval, or less when the Pi's
-//! memory is short, and are then kept or discarded by the base station's
-//! latest confirmation. A frame that no confirmation reaches yet is written
+//! Frames wait in memory for the buffer interval, or less when memory is
+//! short, and are then kept or discarded by the latest confirmation of what
+//! is being played. A frame that no confirmation reaches yet is written
 //! anyway and cut back out if a later one puts it outside every point, so a
-//! long point or a lost link neither fills the camera's memory nor drops
-//! footage.
+//! long point or a lost link neither fills the memory nor drops footage.
 //!
 //! Each camera's frames of a match go into one file that is only appended
 //! to; a segment is a stretch of it. A new match finalizes the one being
@@ -26,28 +27,25 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use protocol::{AUDIO_FILE, Directive, Margins, MatchManifest, Segment, Side, Span, Timestamp, rig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
-use crate::pairing::{Pairer, StereoFrame};
-use crate::stats;
+mod pairing;
+
+pub use pairing::{Pairer, StereoFrame};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 /// Segments finished so far, written so they can upload before the match ends.
 pub const CLOSED_FILE: &str = "closed.json";
-/// Memory left to the rest of the Pi while frames wait in memory: a full
-/// queue of frames for the recorder, the kernel's writeback, and everything
-/// else running.
-const MEMORY_RESERVE: u64 = 192 << 20;
 /// How often the memory frames may take is measured, and the open match reported.
 const MEMORY_INTERVAL: Duration = Duration::from_millis(250);
 const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub enum Input {
-    Frame(CameraFrame),
+    Frame(StereoFrame),
     Audio(AudioChunk),
     /// What to record, and the base-station time of the read it came from.
     Guide { directive: Directive, confirmed_at: Timestamp },
@@ -76,10 +74,10 @@ pub struct Recorder {
     /// Whether the microphone is being captured; matches that start while
     /// it is get an audio track.
     pub audio: Arc<AtomicBool>,
-    /// Tells the cameras to produce full-resolution frames.
+    /// Set while a match is open, so its frames are wanted.
     pub recording: Arc<AtomicBool>,
-    /// Woken when a finished segment, or the finished match, is ready to upload.
-    pub uploads: Arc<Notify>,
+    /// Woken once a finished segment, or the finished match, is on disk.
+    pub finished: Arc<Notify>,
     /// The footage to keep around each point.
     pub margins: watch::Receiver<Margins>,
     /// How long frames wait in memory before they are kept or discarded, as
@@ -91,6 +89,9 @@ pub struct Recorder {
     /// this much more is kept before each point, and what comes before its
     /// first keyframe left out.
     pub keyframe_span: Duration,
+    /// The most bytes frames waiting in memory and the writer's backlog may
+    /// take together, given how many they take now.
+    pub memory_budget: Box<dyn Fn(u64) -> u64 + Send>,
 }
 
 #[derive(Clone)]
@@ -105,9 +106,10 @@ impl Recorder {
         std::thread::Builder::new()
             .name("recorder".into())
             .spawn(move || {
-                let error = State::new(self, Writer::spawn()).run(inputs).unwrap_err();
-                tracing::error!("recorder failed: {error:#}");
-                std::process::exit(1);
+                if let Err(error) = State::new(self, Writer::spawn()).run(inputs) {
+                    tracing::error!("recorder failed: {error:#}");
+                    std::process::exit(1);
+                }
             })
             .expect("spawn recorder thread");
     }
@@ -142,7 +144,6 @@ pub struct StoredSegment {
 
 struct State {
     config: Recorder,
-    pairer: Pairer,
     /// Frames waiting in memory to be kept or discarded, oldest first.
     frames: VecDeque<StereoFrame>,
     /// Bytes of coded frames in `frames`.
@@ -197,7 +198,6 @@ impl State {
     fn new(config: Recorder, writer: Writer) -> Self {
         State {
             config,
-            pairer: Pairer::default(),
             frames: VecDeque::new(),
             memory_bytes: 0,
             memory_budget: u64::MAX,
@@ -210,6 +210,7 @@ impl State {
         }
     }
 
+    /// Takes inputs until there are no more.
     fn run(mut self, inputs: Receiver<Input>) -> Result<()> {
         let mut last_report = Instant::now();
         let mut last_measure: Option<Instant> = None;
@@ -240,17 +241,13 @@ impl State {
                 last_report = Instant::now();
             }
         }
-        bail!("input channel closed")
+        Ok(())
     }
 
-    /// Lets the frames in memory and the writer's backlog take what the Pi
-    /// can spare beyond [`MEMORY_RESERVE`], and reports how far back the
-    /// frames reach.
+    /// Sets what the frames in memory and the writer's backlog may take,
+    /// and reports how far back the frames reach.
     fn measure_memory(&mut self) {
-        if let Some(available) = stats::available_memory() {
-            self.memory_budget =
-                (self.memory_bytes + self.writer.unwritten_bytes() + available).saturating_sub(MEMORY_RESERVE);
-        }
+        self.memory_budget = (self.config.memory_budget)(self.memory_bytes + self.writer.unwritten_bytes());
         let open_match = self.session.as_ref().map(|session| OpenMatch {
             match_id: session.match_id.clone(),
             window: self.held_span(),
@@ -271,13 +268,11 @@ impl State {
         })
     }
 
-    fn take(&mut self, frame: CameraFrame) -> Result<()> {
-        for stereo in self.pairer.push(frame) {
-            // After a gap, frames only decode again from a keyframe.
-            self.broken = (self.broken || stereo.after_gap) && !stereo.keyframe;
-            if !self.broken {
-                self.hold(stereo);
-            }
+    fn take(&mut self, frame: StereoFrame) -> Result<()> {
+        // After a gap, frames only decode again from a keyframe.
+        self.broken = (self.broken || frame.after_gap) && !frame.keyframe;
+        if !self.broken {
+            self.hold(frame);
         }
         self.release()
     }
@@ -379,7 +374,6 @@ impl State {
         self.session.as_mut().expect("an open match").play = play;
         self.close_open_spans();
         self.config.recording.store(false, Ordering::Relaxed);
-        self.pairer.clear();
         self.decide_through(Timestamp(i64::MAX))?;
         let session = self.session.take().expect("an open match");
         self.finish(session)?;
@@ -451,7 +445,7 @@ impl State {
             }
         }
         if session.segments.len() != before {
-            self.notify_uploads()?;
+            self.notify_finished()?;
         }
         Ok(())
     }
@@ -483,7 +477,7 @@ impl State {
             }
         }
         if session.segments.len() != before {
-            self.notify_uploads()?;
+            self.notify_finished()?;
         }
         while self.writer.unwritten_bytes() > self.memory_budget {
             self.writer.wait(MEMORY_INTERVAL);
@@ -492,11 +486,12 @@ impl State {
         Ok(())
     }
 
-    /// Wakes the uploads once what's been written so far is on disk.
-    fn notify_uploads(&self) -> Result<()> {
-        let uploads = self.config.uploads.clone();
+    /// Wakes whoever waits for finished footage once what's been written so
+    /// far is on disk.
+    fn notify_finished(&self) -> Result<()> {
+        let finished = self.config.finished.clone();
         self.writer.run(0, move || {
-            uploads.notify_one();
+            finished.notify_one();
             Ok(())
         })
     }
@@ -528,7 +523,7 @@ impl State {
             fs::rename(&temp, dir.join(MANIFEST_FILE))?;
             Ok(())
         })?;
-        self.notify_uploads()
+        self.notify_finished()
     }
 }
 
@@ -693,8 +688,8 @@ impl Session {
                     Ok(())
                 })?;
             }
-            // What closed.json lists has to be in the files, for uploads after
-            // a crash.
+            // What closed.json lists has to be in the files, for a recording
+            // taken up again after a crash.
             self.track.flush()?;
             self.segments.push(StoredSegment {
                 segment: open.segment,
@@ -1047,18 +1042,19 @@ mod tests {
                 root: root.to_owned(),
                 audio: Arc::new(AtomicBool::new(false)),
                 recording: Arc::new(AtomicBool::new(false)),
-                uploads: Arc::new(Notify::new()),
+                finished: Arc::new(Notify::new()),
                 margins,
                 buffer,
                 open_match: watch::channel(None).0,
                 keyframe_span: Duration::ZERO,
+                memory_budget: Box::new(|_| u64::MAX),
             },
             Writer::inline(),
         )
     }
 
     fn temp(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("csw-recorder-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("recorder-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root
@@ -1381,9 +1377,12 @@ mod tests {
             let match_id = format!("span{span_frames}");
             let play = vec![span(frame(6), Some(frame(9)))];
             state.on_guide(record(&match_id, play.clone()), frame(0))?;
+            let mut pairer = Pairer::default();
             for n in 0..12 {
                 for side in camera_frames(n, 4) {
-                    state.take(side)?;
+                    for stereo in pairer.push(side) {
+                        state.take(stereo)?;
+                    }
                 }
             }
             state.on_guide(finalize(&match_id, play), frame(20))?;
@@ -1417,11 +1416,14 @@ mod tests {
         let mut state = state(&root, Duration::from_secs(12));
         let play = vec![span(frame(0), Some(frame(7)))];
         state.on_guide(record("a", play.clone()), frame(0))?;
+        let mut pairer = Pairer::default();
         for n in 0..8 {
             for side in camera_frames(n, 4) {
                 // The left camera's frame 2 never comes.
                 if !(n == 2 && side.side == Side::Left) {
-                    state.take(side)?;
+                    for stereo in pairer.push(side) {
+                        state.take(stereo)?;
+                    }
                 }
             }
         }

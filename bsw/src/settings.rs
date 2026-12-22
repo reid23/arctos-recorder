@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use protocol::{
-    DEFAULT_BUFFER, DEFAULT_MARGINS, DEFAULT_PREVIEW_QUALITY, DEFAULT_RECORD_QUALITY, Margins, rig,
+    DEFAULT_BUFFER, DEFAULT_MARGINS, DEFAULT_RECORD_QUALITY, Margins,
 };
 use serde::{Deserialize, Serialize};
 use stitching::encode::VideoQuality;
@@ -83,16 +83,11 @@ pub struct LiveSettings {
     /// second.
     #[serde(default = "default_forward_bitrate")]
     pub forward_bitrate: f64,
-    /// Of the previews the cameras send, one of [`rig::PREVIEW_SIZES`].
-    pub camera_size: (u32, u32),
-    /// JPEG quality (1 to 100) of the previews the cameras send.
-    pub camera_quality: u8,
 }
 
 impl LiveSettings {
     pub const WIDTHS: RangeInclusive<u32> = 320..=3840;
     pub const BITRATES: RangeInclusive<f64> = 0.5..=50.0;
-    pub const CAMERA_QUALITIES: RangeInclusive<u8> = 20..=DEFAULT_PREVIEW_QUALITY;
 }
 
 fn default_forward_bitrate() -> f64 {
@@ -105,22 +100,21 @@ impl Default for LiveSettings {
             width: 1280,
             bitrate: 4.0,
             forward_bitrate: default_forward_bitrate(),
-            camera_size: rig::DEFAULT_PREVIEW_SIZE,
-            camera_quality: DEFAULT_PREVIEW_QUALITY,
         }
     }
 }
 
-/// What the cameras record of each match, and how finely recordings are
-/// kept: by the cameras, and once stitched.
+/// What is recorded of each match, and how finely recordings are kept: as
+/// the cameras code them, and once stitched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingSettings {
-    /// JPEG quality (1 to 100) of the frames the cameras record.
+    /// The JPEG quality (1 to 100) whose detail the cameras keep as they
+    /// code their frames.
     pub camera_quality: u8,
     pub video_quality: VideoQuality,
     pub margins: Margins,
-    /// How long undecided frames stay in memory on the camera. Older ones
+    /// How long each camera's undecided frames stay in memory. Older ones
     /// spill to disk until a confirmation keeps or drops them.
     pub buffer: Duration,
 }
@@ -129,12 +123,12 @@ impl RecordingSettings {
     pub const CAMERA_QUALITIES: RangeInclusive<u8> = 50..=100;
     /// Of each margin, in seconds.
     pub const MARGINS: RangeInclusive<f64> = 0.0..=20.0;
-    /// In seconds. The buffer takes about 60 MB of a camera's memory a
-    /// second at the default JPEG quality.
-    pub const BUFFERS: RangeInclusive<f64> = 1.0..=6.0;
+    /// In seconds. The buffer takes some 5 MB of memory a second for each
+    /// camera.
+    pub const BUFFERS: RangeInclusive<f64> = 1.0..=30.0;
     /// In seconds: the finest step the margins and buffer are set in, and
     /// the least the buffer exceeds the margin before points by, as the
-    /// start of a point reaches the cameras late.
+    /// start of a point is heard of late.
     pub const STEP: f64 = 0.5;
 
     /// Keeps the margin before points shorter than the buffer.
@@ -354,8 +348,6 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => return Err(e.into()),
         }?;
-        settings.live.camera_size = rig::DEFAULT_PREVIEW_SIZE;
-        settings.live.camera_quality = settings.live.camera_quality.min(DEFAULT_PREVIEW_QUALITY);
         settings.recording.buffer =
             settings.recording.buffer.min(Duration::from_secs_f64(*RecordingSettings::BUFFERS.end()));
         settings.recording.keep_before_within_buffer();

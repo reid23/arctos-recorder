@@ -4,13 +4,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
-use protocol::{
-    CameraStats, Instructions, MatchManifest, Registration, Segment, Timestamp, UploadStart, api,
-};
-use reqwest::{Body, Client};
-use tokio::io::AsyncRead;
+use protocol::{CameraStats, Instructions, Registration, Timestamp, api};
+use reqwest::Client;
 use tokio::sync::watch;
-use tokio_util::io::ReaderStream;
 
 use crate::clock::Clock;
 
@@ -61,9 +57,9 @@ impl BaseStation {
         self.registered.subscribe()
     }
 
-    pub fn preview_url(&self) -> String {
+    pub fn stream_url(&self) -> String {
         let ws = self.url.read().unwrap().replacen("http", "ws", 1);
-        format!("{ws}{}", api::preview(&self.camera))
+        format!("{ws}{}", api::stream(&self.camera))
     }
 
     /// Estimates the offset to the base station's clock from the fastest of
@@ -118,46 +114,6 @@ impl BaseStation {
             .error_for_status()?
             .json()
             .await?)
-    }
-
-    pub async fn start_upload(&self, match_id: &str, start: &UploadStart) -> Result<()> {
-        self.http
-            .put(self.endpoint(&api::upload(&self.camera, match_id)))
-            .json(start)
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
-    }
-
-    pub async fn upload_file(
-        &self,
-        match_id: &str,
-        segment: &Segment,
-        file: &str,
-        contents: impl AsyncRead + Send + Unpin + 'static,
-    ) -> Result<()> {
-        self.http
-            .put(self.endpoint(&api::recording_file(&self.camera, match_id, segment, file)))
-            .body(Body::wrap_stream(ReaderStream::with_capacity(
-                contents,
-                1 << 20,
-            )))
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
-    }
-
-    pub async fn upload_manifest(&self, manifest: &MatchManifest) -> Result<()> {
-        self.http
-            .put(self.endpoint(&api::recording(&self.camera, &manifest.match_id)))
-            .json(manifest)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {

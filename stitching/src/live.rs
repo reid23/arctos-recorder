@@ -1,18 +1,19 @@
-//! Stitching a camera's live previews into a panorama preview.
+//! Stitching a camera's live frames into a panorama.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use protocol::Side;
-use turbojpeg::{Compressor, Decompressor, Subsamp, YuvImage};
+use protocol::{Side, rig};
+use turbojpeg::{Compressor, Subsamp, YuvImage};
 
 use crate::geometry::StitchConfig;
 use crate::gpu::{Gpu, Output, OverlayImage, Stitcher, YuvPlanes};
 use crate::overlay::PlacedImage;
 
-/// Frame rate sent to stream servers. Sparse preview inputs are duplicated.
-pub const FPS: u32 = 30;
+/// Frame rate sent to stream servers: the cameras'. Frames missing are
+/// filled in with the one before.
+pub const FPS: u32 = rig::FPS;
 /// Of the stitched panoramas, which are compressed again to be restreamed.
 const JPEG_QUALITY: i32 = 90;
 
@@ -92,37 +93,19 @@ impl LiveStitcher {
     }
 }
 
-/// The size of a pair of preview JPEGs; `None` if they differ, as they do
-/// for a moment while the cameras change it.
-pub fn pair_size(jpegs: [&[u8]; 2]) -> Result<Option<(u32, u32)>> {
-    let [left, right] = jpegs.map(|jpeg| {
-        turbojpeg::read_header(jpeg)
-            .map(|header| (header.width as u32, header.height as u32))
-            .context("reading a preview's size")
-    });
-    let (left, right) = (left?, right?);
-    Ok((left == right).then_some(left))
-}
-
-/// A pair of full-range YUV420P previews, the left one stacked on top of the
+/// A pair of full-range YUV420P frames, the left one stacked on top of the
 /// right one. That makes it one ordinary [`StereoYuv::stacked_size`]
 /// YUV420P frame for ffmpeg, while each camera's planes are still
 /// contiguous.
 pub struct StereoYuv {
     preview_size: (u32, u32),
     data: Vec<u8>,
-    /// Each camera's preview as decoded.
-    scratch: [Vec<u8>; 2],
 }
 
 impl StereoYuv {
     pub fn new(preview_size: (u32, u32)) -> Self {
         let luma = (preview_size.0 * preview_size.1) as usize;
-        StereoYuv {
-            preview_size,
-            data: vec![0; luma * 3],
-            scratch: [(); 2].map(|()| vec![0; luma * 3 / 2]),
-        }
+        StereoYuv { preview_size, data: vec![0; luma * 3] }
     }
 
     pub fn preview_size(&self) -> (u32, u32) {
@@ -146,50 +129,16 @@ impl StereoYuv {
         (self.preview_size.0 * self.preview_size.1) as usize
     }
 
-    /// Decodes both cameras' preview JPEGs (indexed by [`Side::index`]) into
-    /// their halves of the frame, in parallel.
-    pub fn decode(&mut self, decompressors: &mut [Decompressor; 2], jpegs: [&[u8]; 2]) -> Result<()> {
-        let (width, height) = self.preview_size;
-        let decode_preview = |decompressor: &mut Decompressor, jpeg: &[u8], pixels: &mut [u8]| -> Result<()> {
-            let header = decompressor.read_header(jpeg).context("reading a preview's size")?;
-            ensure!(
-                (header.width, header.height) == (width as usize, height as usize),
-                "a preview is {} by {}, not {width} by {height}",
-                header.width,
-                header.height
-            );
-            decompressor
-                .decompress_to_yuv(
-                    jpeg,
-                    YuvImage {
-                        pixels,
-                        width: width as usize,
-                        align: 1,
-                        height: height as usize,
-                        subsamp: Subsamp::Sub2x2,
-                    },
-                )
-                .context("decoding a preview")
-        };
-        let [left_decompressor, right_decompressor] = decompressors;
-        let [left_pixels, right_pixels] = &mut self.scratch;
-        std::thread::scope(|scope| {
-            let right = scope.spawn(|| decode_preview(right_decompressor, jpegs[1], right_pixels));
-            decode_preview(left_decompressor, jpegs[0], left_pixels)?;
-            right
-                .join()
-                .map_err(|_| anyhow::anyhow!("decoding a preview panicked"))?
-        })?;
+    /// Each camera's Y, U and V planes, indexed by [`Side::index`], to
+    /// write.
+    pub fn planes_mut(&mut self) -> [[&mut [u8]; 3]; 2] {
         let luma = self.luma();
-        for (side, decoded) in Side::BOTH.into_iter().zip(&self.scratch) {
-            let (y, chroma) = decoded.split_at(luma);
-            let (u, v) = chroma.split_at(luma / 4);
-            for (plane, source) in [y, u, v].into_iter().enumerate() {
-                let start = plane_start(luma, plane) + side.index() * source.len();
-                self.data[start..start + source.len()].copy_from_slice(source);
-            }
-        }
-        Ok(())
+        let (y, chroma) = self.data.split_at_mut(luma * 2);
+        let (u, v) = chroma.split_at_mut(luma / 2);
+        let (left_y, right_y) = y.split_at_mut(luma);
+        let (left_u, right_u) = u.split_at_mut(luma / 4);
+        let (left_v, right_v) = v.split_at_mut(luma / 4);
+        [[left_y, left_u, left_v], [right_y, right_u, right_v]]
     }
 
     /// Each camera's planes.
@@ -216,51 +165,27 @@ fn plane_start(luma: usize, plane: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn gray_preview(size: (u32, u32), shade: u8) -> Vec<u8> {
-        let (width, height) = (size.0 as usize, size.1 as usize);
-        let pixels = vec![shade; width * height * 3];
-        let image = turbojpeg::Image {
-            pixels: pixels.as_slice(),
-            width,
-            pitch: width * 3,
-            height,
-            format: turbojpeg::PixelFormat::RGB,
-        };
-        turbojpeg::compress(image, 95, Subsamp::Sub2x2).unwrap().to_vec()
-    }
-
-    fn decompressors() -> [Decompressor; 2] {
-        [Decompressor::new().unwrap(), Decompressor::new().unwrap()]
-    }
-
-    fn near(values: &[u8], expected: u8) -> bool {
-        values.iter().all(|value| value.abs_diff(expected) <= 1)
-    }
-
     #[test]
-    fn previews_of_any_size_are_stacked_left_over_right() {
+    fn each_cameras_planes_are_stacked_left_over_right() {
         let size = (64, 36);
         let luma = 64 * 36;
-        let [left, right] = [gray_preview(size, 40), gray_preview(size, 200)];
-        assert_eq!(pair_size([&left, &right]).unwrap(), Some(size));
         let mut frame = StereoYuv::new(size);
         assert_eq!(frame.stacked_size(), (64, 72));
-        frame.decode(&mut decompressors(), [&left, &right]).unwrap();
-        assert_eq!(frame.bytes().len(), luma * 3);
-        assert!(near(&frame.bytes()[..luma], 40));
-        assert!(near(&frame.bytes()[luma..luma * 2], 200));
-        for (planes, shade) in frame.planes().into_iter().zip([40, 200]) {
-            assert_eq!((planes.y.len(), planes.u.len(), planes.v.len()), (luma, luma / 4, luma / 4));
-            assert!(near(planes.y, shade));
-            assert!(near(planes.u, 128) && near(planes.v, 128));
+        for (side, planes) in frame.planes_mut().into_iter().enumerate() {
+            for (plane, samples) in planes.into_iter().enumerate() {
+                samples.fill((10 * side + plane) as u8);
+            }
         }
-    }
-
-    #[test]
-    fn previews_of_another_size_are_refused() {
-        let [small, big] = [gray_preview((64, 36), 40), gray_preview((128, 72), 40)];
-        assert_eq!(pair_size([&small, &big]).unwrap(), None);
-        let mut frame = StereoYuv::new((128, 72));
-        assert!(frame.decode(&mut decompressors(), [&small, &small]).is_err());
+        let bytes = frame.bytes();
+        assert_eq!(bytes.len(), luma * 3);
+        let runs = [(0, luma), (10, luma), (1, luma / 4), (11, luma / 4), (2, luma / 4), (12, luma / 4)];
+        let mut at = 0;
+        for (value, length) in runs {
+            assert!(bytes[at..at + length].iter().all(|&byte| byte == value));
+            at += length;
+        }
+        for (side, planes) in frame.planes().into_iter().enumerate() {
+            assert_eq!((planes.y[0], planes.u[0], planes.v[0]), (10 * side as u8, 10 * side as u8 + 1, 10 * side as u8 + 2));
+        }
     }
 }

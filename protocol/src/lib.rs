@@ -4,34 +4,34 @@
 //! All timestamps are on the base station's clock: each camera estimates its
 //! offset to the base station when it registers and stamps everything it
 //! sends accordingly.
+//!
+//! A connected camera codes every frame of both its cameras and streams
+//! them, with its microphone's audio, to the base station (see
+//! [`StreamMessage`]), which shows them live, streams them, and keeps the
+//! footage of each point.
 
 use std::ops::{Add, Sub};
 use std::time::Duration;
 
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 pub mod api;
+pub mod stream;
+
+pub use stream::{Acknowledgement, StreamMessage, Welcome};
 
 /// The fixed video format of every camera rig.
 pub mod rig {
     /// Recording resolution of each camera (full-sensor 2x2 binned IMX708).
     pub const RECORD_SIZE: (u32, u32) = (2304, 1296);
-    /// Live preview resolutions each camera can be told to send: scaled by
-    /// the ISP from the same 16:9 sensor mode, so all with the same field of
-    /// view.
-    pub const PREVIEW_SIZES: [(u32, u32); 1] = [(1536, 864)];
-    pub const DEFAULT_PREVIEW_SIZE: (u32, u32) = (1536, 864);
+    /// Of the ISP's second stream, scaled from the same 16:9 sensor mode,
+    /// which the camera's own web page previews.
+    pub const PREVIEW_SIZE: (u32, u32) = (1536, 864);
     /// Sensor frame rate.
     pub const FPS: u32 = 56;
-    /// Every `IDLE_PREVIEW_DECIMATION`th sensor frame is encoded while idle.
-    pub const IDLE_PREVIEW_DECIMATION: u32 = 4;
-    /// Every `RECORD_PREVIEW_DECIMATION`th sensor frame is previewed live
-    /// while recording.
-    pub const RECORD_PREVIEW_DECIMATION: u32 = 2;
-    /// Recorded frames from one keyframe to the next: footage can only start
-    /// at a keyframe, so each camera's recording of a point may start up to
-    /// this many frames early.
+    /// Coded frames from one keyframe to the next: footage can only start
+    /// at a keyframe, so each recording of a point may start up to this many
+    /// frames early, and a live view joins at most this many frames late.
     pub const KEYFRAME_INTERVAL: u32 = FPS;
     /// Audio is recorded as mono signed 16-bit little-endian PCM at this rate.
     pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -143,48 +143,27 @@ pub struct AudioDevice {
 pub const ARCTOS_URL: &str = "https://events.californiajugger.org";
 /// The ALSA PCM cameras capture audio from unless told otherwise.
 pub const DEFAULT_AUDIO_DEVICE: &str = "default";
-/// The JPEG quality cameras record at unless told otherwise.
+/// The JPEG quality whose detail cameras code their frames with unless told
+/// otherwise.
 pub const DEFAULT_RECORD_QUALITY: u8 = 80;
-/// The JPEG quality of the previews unless told otherwise.
-pub const DEFAULT_PREVIEW_QUALITY: u8 = 50;
-/// The footage cameras keep around each point unless told otherwise.
+/// The footage kept around each point unless set otherwise.
 pub const DEFAULT_MARGINS: Margins = Margins {
     before: Duration::from_secs(3),
     after: Duration::from_secs(3),
 };
-/// How long cameras keep frames in memory unless told otherwise (see
-/// [`Instructions::buffer`]).
+/// How long frames wait in memory before they are kept or discarded unless
+/// set otherwise, so a point that starts late still gets the margin before
+/// it.
 pub const DEFAULT_BUFFER: Duration = Duration::from_secs(6);
 
 /// What the base station currently wants a camera to do, polled at 1 Hz.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Instructions {
-    pub directive: Directive,
-    /// Base-station time of the Arctos read behind [`Self::directive`].
-    /// Frames newer than this are not discarded. It stays put when that read
-    /// failed, or was of some match other than the one being recorded.
-    pub confirmed_at: Timestamp,
     /// ALSA PCM name of the microphone to capture.
     pub audio_device: String,
-    /// JPEG quality (1 to 100) of the frames recorded.
+    /// The JPEG quality (1 to 100) whose detail the coded frames keep.
     pub record_quality: u8,
-    /// One of [`rig::PREVIEW_SIZES`]. Changing it restarts capturing, so
-    /// the camera waits until it isn't recording.
-    pub preview_size: (u32, u32),
-    /// JPEG quality (1 to 100) of the previews.
-    pub preview_quality: u8,
     pub focus: Focus,
-    pub margins: Margins,
-    /// How long frames wait in memory before they are kept or discarded, so
-    /// a point that starts late still gets the margin before it. Cameras
-    /// with less memory to spare keep less (see [`CameraStats::buffer`]).
-    /// Frames no confirmation has reached by then are written, and cut out
-    /// again if one puts them outside every point.
-    pub buffer: Duration,
-    /// Megabits a second the camera's uploads may take, so that they leave
-    /// the live previews what they need. `None` for no limit.
-    pub upload_megabits: Option<u32>,
-    pub live: LiveMedia,
     /// How the rig is set up (a `bsw` `RigSetup`: its calibration, view,
     /// blend, and so on), for the camera to keep and send back in
     /// [`Registration::setup`] so that any base station stitches it the same
@@ -192,24 +171,7 @@ pub struct Instructions {
     pub setup: serde_json::Value,
 }
 
-/// What a camera streams to the base station as it happens. Previews and
-/// audio take much of the network, so the camera only streams what is in use.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveMedia {
-    /// Stream previews, as for a live stream or calibrating.
-    pub previews: bool,
-    /// Stream every frame, at the recording resolution, instead of samples
-    /// of them.
-    pub full_rate: bool,
-    /// While not streaming previews, the camera sends one pair of them each
-    /// time this changes, and once when it starts.
-    pub preview_requests: u32,
-    /// Stream the microphone's audio, as for a live stream or testing the
-    /// microphone.
-    pub audio: bool,
-}
-
-/// How much footage a camera keeps around each point.
+/// How much footage is kept around each point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Margins {
     /// From before the point starts.
@@ -247,20 +209,24 @@ pub struct CameraStats {
     pub frames: [FrameCounts; 2],
     /// The last autofocus asked for since the camera software started.
     pub autofocus: Option<AutofocusOutcome>,
-    /// How far back the frames waiting in memory reach while the camera
-    /// records: at most [`Instructions::buffer`]. `None` while it isn't
-    /// recording.
+    /// What the camera has coded that the base station hasn't yet
+    /// acknowledged.
     #[serde(default)]
-    pub buffer: Option<Duration>,
-    /// The match being recorded, if any.
-    #[serde(default)]
-    pub recording: Option<String>,
+    pub backlog: Backlog,
     /// The link the camera reaches the base station on, if it could be read.
     #[serde(default)]
     pub link: Option<Link>,
     /// Whether the microphone is being captured.
     #[serde(default)]
     pub capturing_audio: bool,
+}
+
+/// What of a camera's stream the base station has yet to acknowledge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backlog {
+    pub bytes: u64,
+    /// When the oldest frame waiting was captured; `None` if none is.
+    pub oldest: Option<Timestamp>,
 }
 
 /// Bytes on a network link since the machine booted, and how fast it is.
@@ -298,11 +264,6 @@ pub struct FrameCounts {
     /// Delivered by the sensor.
     pub captured: u64,
     pub dropped: u64,
-    /// Previews due, including those dropped.
-    pub previews: u64,
-    /// Previews dropped because the camera's encoding or the base station
-    /// wasn't keeping up.
-    pub previews_dropped: u64,
 }
 
 /// A stretch of play, e.g. one point. `end` is `None` while it is ongoing.
@@ -319,7 +280,7 @@ impl Span {
     }
 }
 
-/// What to record.
+/// What to record, as Arctos says and the operator adds to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Directive {
@@ -352,7 +313,7 @@ impl Directive {
 
 /// One contiguous run of frames, stored as a directory named after its start
 /// time containing [`LEFT_FILE`], [`RIGHT_FILE`] and (if the match has audio)
-/// [`AUDIO_FILE`]. The base station replaces the cameras' files with
+/// [`AUDIO_FILE`]. The base station replaces the coded files with
 /// [`LEFT_VIDEO`] and [`RIGHT_VIDEO`] before stitching or uploading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
@@ -388,15 +349,7 @@ pub const RIGHT_VIDEO: &str = "right.mp4";
 /// Raw PCM audio (see [`rig::AUDIO_SAMPLE_RATE`]) starting at the segment start.
 pub const AUDIO_FILE: &str = "audio.pcm";
 
-/// Sent by a camera before it uploads a finished match's files.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct UploadStart {
-    /// Of all the files together.
-    pub bytes: u64,
-}
-
-/// Describes a finished match recording; sent after all of its files are
-/// uploaded. The base station acknowledges it once everything is on disk.
+/// Describes a finished match recording of one camera.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MatchManifest {
     pub match_id: String,
@@ -405,8 +358,8 @@ pub struct MatchManifest {
 }
 
 impl MatchManifest {
-    /// The files the camera uploads: a stream for each camera, and the audio,
-    /// if recorded.
+    /// The files recorded: a stream for each camera, and the audio, if
+    /// recorded.
     pub fn files(&self) -> impl Iterator<Item = (Segment, &'static str)> + '_ {
         let audio: &[&str] = if self.audio { &[AUDIO_FILE] } else { &[] };
         self.segments.iter().flat_map(move |&segment| {
@@ -427,50 +380,6 @@ impl MatchManifest {
                 .chain(audio)
                 .map(move |&file| (segment, file))
         })
-    }
-}
-
-/// A live preview JPEG of one camera.
-#[derive(Clone, Debug)]
-pub struct PreviewFrame<B> {
-    pub side: Side,
-    pub timestamp: Timestamp,
-    pub jpeg: B,
-}
-
-/// A message of the live preview WebSocket, sent as one binary message:
-/// `[frame tag: u8][timestamp: i64 LE][jpeg...]` for frames, or
-/// `[AUDIO_TAG: u8][pcm...]` for audio.
-#[derive(Clone, Debug)]
-pub enum PreviewMessage<B> {
-    Frame(PreviewFrame<B>),
-    /// Microphone audio, as in [`AUDIO_FILE`], continuing the previous
-    /// audio message.
-    Audio(B),
-}
-
-const AUDIO_TAG: u8 = 2;
-const FRAME_TAG_BASE: u8 = 3;
-
-impl<B: AsRef<[u8]>> PreviewMessage<B> {
-    pub fn encode(&self) -> Vec<u8> {
-        match self {
-            PreviewMessage::Frame(frame) => {
-                let jpeg = frame.jpeg.as_ref();
-                let mut out = Vec::with_capacity(9 + jpeg.len());
-                out.push(FRAME_TAG_BASE + frame.side as u8);
-                out.extend_from_slice(&frame.timestamp.0.to_le_bytes());
-                out.extend_from_slice(jpeg);
-                out
-            }
-            PreviewMessage::Audio(pcm) => {
-                let pcm = pcm.as_ref();
-                let mut out = Vec::with_capacity(1 + pcm.len());
-                out.push(AUDIO_TAG);
-                out.extend_from_slice(pcm);
-                out
-            }
-        }
     }
 }
 
@@ -506,39 +415,6 @@ fn route_row(line: &str) -> Option<(&str, u32, u32)> {
     let destination = u32::from_str_radix(fields.next()?, 16).ok()?.swap_bytes();
     let mask = u32::from_str_radix(fields.nth(5)?, 16).ok()?.swap_bytes();
     Some((interface, destination, mask))
-}
-
-impl PreviewMessage<Bytes> {
-    /// Splits an encoded message; `None` if it is malformed.
-    pub fn decode(message: Bytes) -> Option<Self> {
-        let tag = *message.first()?;
-        if tag == AUDIO_TAG {
-            return Some(PreviewMessage::Audio(message.slice(1..)));
-        }
-        Some(match tag {
-            0 => PreviewMessage::Frame(PreviewFrame {
-                side: Side::Left,
-                timestamp: Timestamp(0),
-                jpeg: message.slice(1..),
-            }),
-            1 => PreviewMessage::Frame(PreviewFrame {
-                side: Side::Right,
-                timestamp: Timestamp(0),
-                jpeg: message.slice(1..),
-            }),
-            FRAME_TAG_BASE => PreviewMessage::Frame(PreviewFrame {
-                side: Side::Left,
-                timestamp: Timestamp(i64::from_le_bytes(message.get(1..9)?.try_into().ok()?)),
-                jpeg: message.slice(9..),
-            }),
-            tag if tag == FRAME_TAG_BASE + 1 => PreviewMessage::Frame(PreviewFrame {
-                side: Side::Right,
-                timestamp: Timestamp(i64::from_le_bytes(message.get(1..9)?.try_into().ok()?)),
-                jpeg: message.slice(9..),
-            }),
-            _ => return None,
-        })
-    }
 }
 
 #[cfg(test)]

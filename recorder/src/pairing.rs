@@ -1,5 +1,5 @@
 //! Joins the left and right frames of each pair the cameras' frames were
-//! matched into as they were captured (see [`crate::camera`]).
+//! matched into as they were captured.
 //!
 //! The two sides are coded on threads of their own, so one side's frames
 //! can run ahead of the other's; a frame waits for its partner, which is
@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use protocol::{Side, Timestamp};
 
-use crate::recorder::CameraFrame;
+use crate::CameraFrame;
 
+#[derive(Clone)]
 pub struct StereoFrame {
     pub timestamp: Timestamp,
     /// Whether both sides' frames are keyframes, so the pair can start a

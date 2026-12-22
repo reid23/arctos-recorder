@@ -28,3 +28,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 turbojpeg.workspace = true
 scene-codec.workspace = true
+recorder.workspace = true

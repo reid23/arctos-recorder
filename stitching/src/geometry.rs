@@ -707,7 +707,7 @@ mod tests {
             ..StitchConfig::fitting(calibration)
         };
         assert_close(config.native_width(rig::RECORD_SIZE), 982.0 * PI, 1e-9);
-        assert_close(config.native_width(rig::DEFAULT_PREVIEW_SIZE), 982.0 * PI * 2.0 / 3.0, 1e-9);
+        assert_close(config.native_width(rig::PREVIEW_SIZE), 982.0 * PI * 2.0 / 3.0, 1e-9);
     }
 
     #[test]

@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use dioxus::prelude::*;
-use protocol::rig;
 use stitching::encode::VideoQuality;
 
 use super::controls::NumberSlider;
@@ -236,38 +235,6 @@ pub fn Settings() -> Element {
                     }
                 },
             }
-            label { class: "row",
-                title: "Of the previews the cameras send, which the streams are stitched from. Bigger looks sharper \
-                        but takes more of the cameras' CPU and of the network. A camera recording a match waits \
-                        for it to end before changing",
-                span { class: "label", "Camera frames" }
-                select {
-                    onchange: move |e: FormEvent| {
-                        if let Ok(index) = e.value().parse::<usize>() {
-                            edit(drafts, settings_now, Section::Live, |s| s.live.camera_size = rig::PREVIEW_SIZES[index]);
-                        }
-                    },
-                    for (index, (width, height)) in rig::PREVIEW_SIZES.into_iter().enumerate() {
-                        option {
-                            value: "{index}",
-                            selected: (width, height) == settings.live.camera_size,
-                            "{width} by {height}"
-                        }
-                    }
-                }
-            }
-            NumberInput {
-                label: "Camera JPEG quality",
-                title: "How finely the cameras compress their previews, out of 100. Higher looks sharper but takes \
-                        more of the cameras' CPU and of the network",
-                min: f64::from(*LiveSettings::CAMERA_QUALITIES.start()),
-                max: f64::from(*LiveSettings::CAMERA_QUALITIES.end()),
-                step: 1.0,
-                value: f64::from(settings.live.camera_quality),
-                onchange: move |quality: f64| {
-                    edit(drafts, settings_now, Section::Live, |s| s.live.camera_quality = quality.round() as u8)
-                },
-            }
             Apply { section: Section::Live, drafts }
         }
         fieldset {
@@ -283,8 +250,8 @@ pub fn Settings() -> Element {
             }
             NumberInput {
                 label: "JPEG quality",
-                title: "How finely the cameras compress the frames they record, out of 100. Higher keeps more detail \
-                        but takes more of the cameras' CPU, so they may drop frames, and makes bigger uploads",
+                title: "The JPEG quality, out of 100, whose detail the cameras keep as they code their frames. \
+                        Higher keeps more detail but takes more of the cameras' CPU and of the network",
                 min: f64::from(*RecordingSettings::CAMERA_QUALITIES.start()),
                 max: f64::from(*RecordingSettings::CAMERA_QUALITIES.end()),
                 step: 1.0,
@@ -295,8 +262,8 @@ pub fn Settings() -> Element {
             }
             NumberSlider {
                 label: "Before points",
-                title: "Footage the cameras keep from before each point starts. Shorter than the camera buffer, \
-                        which must also cover how late a point's start reaches the cameras (see Performance)",
+                title: "Footage kept from before each point starts. Shorter than the buffer, which must also \
+                        cover how late a point's start reaches this computer (see Performance)",
                 min: *RecordingSettings::MARGINS.start(),
                 max: RecordingSettings::MARGINS.end().min(settings.recording.buffer.as_secs_f64() - RecordingSettings::STEP),
                 step: RecordingSettings::STEP,
@@ -307,7 +274,7 @@ pub fn Settings() -> Element {
             }
             NumberSlider {
                 label: "After points",
-                title: "Footage the cameras keep from after each point ends",
+                title: "Footage kept from after each point ends",
                 min: *RecordingSettings::MARGINS.start(),
                 max: *RecordingSettings::MARGINS.end(),
                 step: RecordingSettings::STEP,
@@ -317,10 +284,10 @@ pub fn Settings() -> Element {
                 oninput: recording_time(|recording, after| recording.margins.after = after),
             }
             NumberSlider {
-                label: "Camera buffer",
-                title: "How long a camera keeps undecided frames in memory. Older ones stay on disk until a \
+                label: "Buffer",
+                title: "How long each camera's undecided frames stay in memory. Older ones stay on disk until a \
                         confirmation says whether they fall in a point. Longer than Before points by at least how \
-                        late a point's start reaches the cameras (see Performance). Longer uses more memory",
+                        late a point's start reaches this computer (see Performance). Longer uses more memory",
                 min: RecordingSettings::BUFFERS.start().max(settings.recording.margins.before.as_secs_f64() + RecordingSettings::STEP),
                 max: *RecordingSettings::BUFFERS.end(),
                 step: RecordingSettings::STEP,

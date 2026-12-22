@@ -1,14 +1,16 @@
 //! bsw: the base station desktop app.
 //!
-//! Runs an HTTP server the field cameras connect to, relays the Arctos
-//! scoreboard to them so they know what to record, shows their live feeds,
-//! and stitches (locally or in the cloud) and uploads the match recordings
-//! they send back.
+//! Runs an HTTP server the field cameras connect to and stream every frame
+//! to, shows their live feeds and streams them, keeps the play of each match
+//! from their streams as the Arctos scoreboard says, and stitches (locally
+//! or in the cloud) and uploads those recordings.
 
 mod account;
 mod calibrator;
 mod camera_port;
 mod cloud;
+mod cutting;
+mod decoding;
 mod discovery;
 mod fields;
 mod hub;
@@ -21,8 +23,8 @@ mod restream;
 mod virtual_camera;
 mod server;
 mod settings;
+mod stream;
 mod ui;
-mod upload_budget;
 
 use std::sync::Arc;
 

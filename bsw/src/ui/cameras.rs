@@ -79,7 +79,6 @@ fn Camera(id: String) -> Element {
         .is_some_and(|expected| software_id.as_ref() != Some(expected));
     let settings = settings.read();
     let camera = settings.cameras.get(&id).cloned().unwrap_or_default();
-    let streaming = settings.streams_live(&id);
     let stitched_here = settings.stitches_live_locally(&id);
     let virtual_cameras = if camera.live_stream == LiveStream::VirtualCamera {
         virtual_camera::devices()
@@ -130,10 +129,6 @@ fn Camera(id: String) -> Element {
             let device = Some(e.value()).filter(|d| !d.is_empty());
             hub.update_settings(|s| s.cameras.entry(id.clone()).or_default().virtual_camera = device);
         }
-    };
-    let request_preview = {
-        let (hub, id) = (hub.clone(), id.clone());
-        move |_| hub.request_preview(&id)
     };
     let set_stream_url = {
         let (hub, id) = (hub.clone(), id.clone());
@@ -339,15 +334,6 @@ fn Camera(id: String) -> Element {
                     div { class: "camera-actions",
                         if software_outdated {
                             span { class: "error", "Camera software is out of date. Update it." }
-                        }
-                        if !streaming {
-                            button {
-                                title: "Have the camera send a new preview. It only streams them while live streaming \
-                                        or streaming only.",
-                                disabled: !online,
-                                onclick: request_preview,
-                                "Request preview"
-                            }
                         }
                         button {
                             title: "Show the left camera's feed on the right and vice versa",
